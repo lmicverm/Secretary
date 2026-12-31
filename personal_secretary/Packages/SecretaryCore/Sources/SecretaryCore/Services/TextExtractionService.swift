@@ -27,10 +27,14 @@ public enum TextExtractionService {
         if ["png", "jpg", "jpeg", "heic", "tif", "tiff"].contains(ext) {
             return ocrImage(at: url)
         }
+        if let text = officeText(from: url, pathExtension: ext) {
+            return text
+        }
         if ["txt", "md", "csv", "json", "html", "htm", "xml"].contains(ext) {
-            return (try? String(contentsOf: url, encoding: .utf8))
+            let text = (try? String(contentsOf: url, encoding: .utf8))
                 ?? (try? String(contentsOf: url, encoding: .isoLatin1))
                 ?? ""
+            return ext.hasPrefix("htm") ? HTMLText.plainText(from: text) : text
         }
         // Last resort: try reading as UTF-8 text for unknown types
         if let text = try? String(contentsOf: url, encoding: .utf8),
@@ -39,6 +43,21 @@ public enum TextExtractionService {
             return text
         }
         return ""
+    }
+
+    /// Word and OpenDocument text. The system importer for these formats exists on macOS only.
+    private static func officeText(from url: URL, pathExtension: String) -> String? {
+        #if canImport(AppKit)
+        // Name the format instead of letting AppKit guess: a ".doc" that is really HTML would
+        // start WebKit, which must not happen off the main thread.
+        let types: [String: NSAttributedString.DocumentType] = [
+            "doc": .docFormat, "docx": .officeOpenXML, "odt": .openDocument, "rtf": .rtf,
+        ]
+        guard let type = types[pathExtension] else { return nil }
+        return try? NSAttributedString(url: url, options: [.documentType: type], documentAttributes: nil).string
+        #else
+        return nil
+        #endif
     }
 
     public static func extractPDFText(from url: URL) -> String {
