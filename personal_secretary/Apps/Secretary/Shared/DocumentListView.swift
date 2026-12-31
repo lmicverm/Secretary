@@ -94,7 +94,6 @@ struct DocumentListView: View {
             #if os(macOS)
             .onDrop(of: SecretaryUTTypes.importTypes.map(\.identifier), isTargeted: nil) { providers in
                 handleDrop(providers)
-                return true
             }
             #endif
         }

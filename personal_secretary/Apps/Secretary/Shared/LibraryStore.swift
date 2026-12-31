@@ -570,7 +570,7 @@ public final class LibraryStore: ObservableObject {
     ) {
         guard let library else { return }
         do {
-            var status = paymentStatus
+            let status = paymentStatus
             var paid = paidAt
             if let status {
                 if status == .paid, paid == nil { paid = Date() }
