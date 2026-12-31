@@ -4,6 +4,7 @@ import SwiftUI
 enum SidebarDestination: Hashable, Identifiable {
     case all
     case inbox
+    case autoFiled
     case favorites
     case expiring
     case category(DocumentSpace, String)
@@ -14,6 +15,7 @@ enum SidebarDestination: Hashable, Identifiable {
         switch self {
         case .all: return DocumentFilter()
         case .inbox: return DocumentFilter(inboxOnly: true)
+        case .autoFiled: return DocumentFilter(autoFiledOnly: true)
         case .favorites: return DocumentFilter(favoritesOnly: true)
         case .expiring: return DocumentFilter(expiringWithinDays: 60)
         case .category(let space, let name):
@@ -25,6 +27,7 @@ enum SidebarDestination: Hashable, Identifiable {
         switch self {
         case .all: return "All documents"
         case .inbox: return "Inbox"
+        case .autoFiled: return "Filed automatically"
         case .favorites: return "Favorites"
         case .expiring: return "Expiring"
         case .category(_, let name): return name
@@ -34,6 +37,7 @@ enum SidebarDestination: Hashable, Identifiable {
 
 struct RootView: View {
     @EnvironmentObject private var store: LibraryStore
+    @Environment(\.scenePhase) private var scenePhase
     @State private var selectedDestination: SidebarDestination? = .inbox
     @State private var selectedDocumentID: String?
     @State private var columnVisibility = NavigationSplitViewVisibility.all
@@ -74,6 +78,10 @@ struct RootView: View {
         .navigationSplitViewStyle(.balanced)
         .onAppear {
             applyDestination(selectedDestination ?? .inbox)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active else { return }
+            Task { await store.checkForNewDocuments() }
         }
         .onChange(of: selectedDestination) { _, destination in
             selectedDocumentID = nil
@@ -134,6 +142,7 @@ struct SidebarView: View {
             Section {
                 navRow("All documents", systemImage: "doc.text", destination: .all)
                 inboxRow
+                autoFiledRow
                 navRow("Favorites", systemImage: "star", destination: .favorites)
                 expiringRow
             } header: {
@@ -237,6 +246,21 @@ struct SidebarView: View {
         .tag(SidebarDestination.inbox)
     }
     
+    private var autoFiledRow: some View {
+        NavigationLink(value: SidebarDestination.autoFiled) {
+            HStack {
+                Label("Filed automatically", systemImage: "wand.and.stars")
+                Spacer()
+                if store.autoFiledCount > 0 {
+                    Text("\(store.autoFiledCount)")
+                        .font(SecretaryTheme.Typography.captionMedium)
+                        .foregroundStyle(SecretaryTheme.textTertiary)
+                }
+            }
+        }
+        .tag(SidebarDestination.autoFiled)
+    }
+
     private var expiringRow: some View {
         NavigationLink(value: SidebarDestination.expiring) {
             HStack {
@@ -260,6 +284,13 @@ struct SidebarView: View {
                             .font(SecretaryTheme.Typography.metadata)
                             .foregroundStyle(SecretaryTheme.textTertiary)
                             .lineLimit(1)
+                    }
+                    if let problem = store.mailboxProblem {
+                        Text(problem)
+                            .font(SecretaryTheme.Typography.metadata)
+                            .foregroundStyle(SecretaryTheme.warn)
+                            .lineLimit(2)
+                            .help(problem)
                     }
                 }
             }

@@ -11,7 +11,7 @@ struct SecretaryApp: App {
                 .environmentObject(store)
                 .tint(SecretaryTheme.accent)
                 .onAppear {
-                    store.bootstrap()
+                    store.start()
                     store.requestNotificationPermission()
                 }
                 #if os(macOS)
@@ -37,6 +37,9 @@ struct SecretaryApp: App {
             CommandMenu("Library") {
                 Button("Scan Drop Folder") {
                     Task { await store.scanDropFolder() }
+                }
+                Button("File Inbox Automatically") {
+                    Task { await store.fileInbox() }
                 }
                 Button("Choose Library Folder…") {
                     store.chooseLibraryRoot()
