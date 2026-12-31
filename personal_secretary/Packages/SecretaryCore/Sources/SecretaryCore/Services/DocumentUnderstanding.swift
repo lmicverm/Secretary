@@ -314,8 +314,7 @@ public enum DocumentUnderstanding {
             (day, month, year) = (Int(parts[0]), Int(parts[1]) ?? monthNumber(parts[1]), fullYear(parts[2]))
         }
         guard let day, let month, let year, (1900...2100).contains(year) else { return nil }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let calendar = Calendar(identifier: .gregorian)
         let components = DateComponents(year: year, month: month, day: day)
         guard let date = calendar.date(from: components),
               calendar.dateComponents([.year, .month, .day], from: date) == components else { return nil }

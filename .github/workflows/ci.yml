@@ -22,7 +22,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Core tests
-        run: swift test --package-path Packages/SecretaryCore
+        run: |
+          TZ=Europe/Brussels swift test --package-path Packages/SecretaryCore
+          TZ=America/Los_Angeles swift test --package-path Packages/SecretaryCore
       - name: Smoke checks
         run: swift run --package-path Packages/SecretaryCore SecretarySmoke
       - name: Mac app

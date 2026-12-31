@@ -184,6 +184,7 @@ final class DutchTextTests: XCTestCase {
         guard let date else { return nil }
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withFullDate]
+        formatter.timeZone = .current
         return formatter.string(from: date)
     }
 
