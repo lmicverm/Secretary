@@ -114,6 +114,13 @@ struct RootView: View {
             }
         }
         .animation(.easeOut(duration: 0.2), value: store.statusMessage)
+        .task(id: store.statusMessage) {
+            // A message ending in "…" describes work in progress and is replaced when that work ends.
+            guard let status = store.statusMessage, !status.hasSuffix("…") else { return }
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled else { return }
+            store.statusMessage = nil
+        }
     }
 
     private func applyDestination(_ destination: SidebarDestination?) {
