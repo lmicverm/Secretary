@@ -99,12 +99,8 @@ struct DocumentDetailView: View {
             }
             applySuggestedTagsIfNeeded()
         }
-        .sheet(isPresented: $showClassify) {
-            ClassifySheet(document: liveDocument)
-                .environmentObject(store)
-                #if os(macOS)
-                .frame(width: 480, height: 560)
-                #endif
+        .sheet(isPresented: $showExtractedText) {
+            extractedTextSheet
         }
     }
 

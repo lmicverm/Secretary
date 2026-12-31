@@ -60,7 +60,6 @@ enum SecretaryTheme {
     static let previewMaxHeight: CGFloat = 920
     static let previewHeightRatio: CGFloat = 0.55
 
-    #if os(macOS)
     static func previewHeight(forViewport viewportHeight: CGFloat) -> CGFloat {
         let proposed = viewportHeight * previewHeightRatio
         return min(previewMaxHeight, max(previewMinHeight, proposed))
