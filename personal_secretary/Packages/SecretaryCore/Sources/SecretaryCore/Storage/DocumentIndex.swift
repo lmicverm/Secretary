@@ -41,8 +41,8 @@ public final class DocumentIndex: @unchecked Sendable {
             INSERT INTO documents (
                 id, relative_path, filename, space, category, year, title, notes, tags,
                 content_hash, ocr_text, is_favorite, expiry_date, file_size,
-                created_at, modified_at, indexed_at, payment_status, paid_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_at, modified_at, indexed_at, payment_status, paid_at, filing_state
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 relative_path=excluded.relative_path,
                 filename=excluded.filename,
@@ -61,7 +61,8 @@ public final class DocumentIndex: @unchecked Sendable {
                 modified_at=excluded.modified_at,
                 indexed_at=excluded.indexed_at,
                 payment_status=excluded.payment_status,
-                paid_at=excluded.paid_at;
+                paid_at=excluded.paid_at,
+                filing_state=excluded.filing_state;
             """
             let stmt = try prepare(sql)
             defer { sqlite3_finalize(stmt) }
@@ -97,6 +98,7 @@ public final class DocumentIndex: @unchecked Sendable {
             } else {
                 sqlite3_bind_null(stmt, 19)
             }
+            bind(stmt, 20, record.filingState.rawValue)
 
             try stepDone(stmt)
 
@@ -154,6 +156,9 @@ public final class DocumentIndex: @unchecked Sendable {
             var clauses: [String] = []
             if filter.inboxOnly {
                 clauses.append("relative_path LIKE 'Inbox/%'")
+            }
+            if filter.autoFiledOnly {
+                clauses.append("filing_state = '\(FilingState.automatic.rawValue)'")
             }
             if filter.favoritesOnly {
                 clauses.append("is_favorite = 1")
@@ -259,11 +264,13 @@ public final class DocumentIndex: @unchecked Sendable {
             modified_at REAL NOT NULL,
             indexed_at REAL NOT NULL,
             payment_status TEXT NOT NULL DEFAULT 'notApplicable',
-            paid_at REAL
+            paid_at REAL,
+            filing_state TEXT NOT NULL DEFAULT 'manual'
         );
         """)
         try addColumnIfMissing("payment_status", "TEXT NOT NULL DEFAULT 'notApplicable'")
         try addColumnIfMissing("paid_at", "REAL")
+        try addColumnIfMissing("filing_state", "TEXT NOT NULL DEFAULT 'manual'")
         try exec("CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(content_hash);")
         try exec("CREATE INDEX IF NOT EXISTS idx_documents_space ON documents(space, category);")
         try exec("CREATE INDEX IF NOT EXISTS idx_documents_expiry ON documents(expiry_date);")
@@ -366,7 +373,8 @@ public final class DocumentIndex: @unchecked Sendable {
             modifiedAt: optDate("modified_at") ?? Date(),
             indexedAt: optDate("indexed_at") ?? Date(),
             paymentStatus: payment,
-            paidAt: optDate("paid_at")
+            paidAt: optDate("paid_at"),
+            filingState: FilingState(rawValue: text("filing_state")) ?? .manual
         )
     }
 

@@ -9,6 +9,8 @@ public struct ClassificationSuggestion: Identifiable, Hashable, Sendable {
     public var documentType: String
     public var shortTitle: String
     public var confidence: Double
+    /// Raw evidence behind `confidence`, not capped, so suggestions stay comparable.
+    public var score: Double
     public var reason: String
     /// True when this category is not in the default taxonomy / existing folders yet.
     public var isNewCategory: Bool
@@ -22,6 +24,7 @@ public struct ClassificationSuggestion: Identifiable, Hashable, Sendable {
         documentType: String = "document",
         shortTitle: String,
         confidence: Double,
+        score: Double = 0,
         reason: String,
         isNewCategory: Bool = false,
         tags: [String] = []
@@ -32,6 +35,7 @@ public struct ClassificationSuggestion: Identifiable, Hashable, Sendable {
         self.documentType = documentType
         self.shortTitle = shortTitle
         self.confidence = confidence
+        self.score = score
         self.reason = reason
         self.isNewCategory = isNewCategory
         self.tags = tags
@@ -67,24 +71,25 @@ public enum ClassificationSuggester {
         for document: DocumentRecord,
         catalog: [DocumentRecord],
         learning: ClassificationLearningStore,
+        owner: OwnerProfile = .empty,
+        tokenCache: TokenCache = TokenCache(),
         limit: Int = 5
     ) -> [ClassificationSuggestion] {
-        let fullText = [document.filename, document.title, document.notes, document.ocrText]
-            .joined(separator: "\n")
-        let tokens = TextFeatures.tokens(from: fullText)
-        let detectedYear = FolderSchema.normalizedYear(TextFeatures.detectYear(from: fullText))
+        let tokens = tokenCache.tokens(of: document)
+        let detectedYear = DocumentDateParser.year(in: document)
         let title = suggestedTitle(for: document)
         let knownCategories = knownCategoryNames(from: catalog)
         var scored: [String: Accumulator] = [:]
 
-        // 1) Similar already-classified documents
-        let classified = catalog.filter { !$0.isInbox && !$0.isArchived && $0.space != nil && $0.category != nil }
+        // 1) Similar documents the user filed or confirmed. Unconfirmed automatic filings are left
+        // out so one wrong guess cannot reinforce itself.
+        let classified = catalog.filter {
+            $0.id != document.id && !$0.isInbox && !$0.isArchived
+                && $0.space != nil && $0.category != nil && $0.filingState == .manual
+        }
         for other in classified {
-            let otherTokens = TextFeatures.tokens(
-                from: [other.filename, other.title, other.notes, other.ocrText].joined(separator: "\n")
-            )
-            let overlap = TextFeatures.jaccard(tokens, otherTokens)
-            guard overlap >= 0.08 else { continue }
+            let overlap = TextFeatures.jaccard(tokens, tokenCache.tokens(of: other))
+            guard overlap >= 0.15 else { continue }
             let year = detectedYear ?? FolderSchema.normalizedYear(other.year)
             let key = destinationKey(space: other.space!, category: other.category!, year: year)
             var acc = scored[key] ?? Accumulator(
@@ -94,77 +99,58 @@ public enum ClassificationSuggester {
                 documentType: inferredType(from: other.filename) ?? "document",
                 isNewCategory: !knownCategories.contains(normalizedCategoryKey(other.category!))
             )
-            acc.score += overlap * 4.0
-            acc.year = year
-            acc.reasons.insert("similar to \(other.displayTitle)")
-            if let type = inferredType(from: other.filename) {
-                acc.documentType = type
+            // Best match only: summing would let the fullest folder win every time.
+            let similarity = overlap * 5.0
+            if similarity > acc.similarity {
+                acc.score += similarity - acc.similarity
+                acc.similarity = similarity
+                acc.reasons.removeAll { $0.hasPrefix("similar to ") }
+                acc.addReason("similar to \(other.displayTitle)")
+                if let type = inferredType(from: other.filename) {
+                    acc.documentType = type
+                }
             }
             scored[key] = acc
         }
 
         // 2) Learned token → destination weights
-        for signal in learning.matchingSignals(tokens: tokens) {
-            guard let space = DocumentSpace(rawValue: signal.space) else { continue }
-            let year = detectedYear ?? FolderSchema.normalizedYear(signal.year)
-            let key = destinationKey(space: space, category: signal.category, year: year)
+        for learned in learning.scores(tokens: tokens) {
+            guard let space = DocumentSpace(rawValue: learned.space) else { continue }
+            let year = detectedYear ?? FolderSchema.normalizedYear(learned.year)
+            let key = destinationKey(space: space, category: learned.category, year: year)
             var acc = scored[key] ?? Accumulator(
                 space: space,
-                category: signal.category,
+                category: learned.category,
                 year: year,
-                documentType: signal.documentType ?? "document",
-                isNewCategory: !knownCategories.contains(normalizedCategoryKey(signal.category))
+                documentType: learned.documentType ?? "document",
+                isNewCategory: !knownCategories.contains(normalizedCategoryKey(learned.category))
             )
-            acc.score += min(Double(signal.weight), 12) * 0.35
-            acc.year = year
-            acc.reasons.insert("learned from past filings")
-            if let type = signal.documentType {
-                acc.documentType = type
+            acc.score += learned.score
+            acc.addReason("learned from past filings")
+            scored[key] = acc
+        }
+
+        // 3) Belgian topics: which subject, and whether it is personal or company paperwork
+        for match in TopicClassifier.matches(for: document, owner: owner) {
+            let year = match.preferYear || detectedYear != nil ? detectedYear : nil
+            let key = destinationKey(space: match.space, category: match.category, year: year)
+            var acc = scored[key] ?? Accumulator(
+                space: match.space,
+                category: match.category,
+                year: year,
+                documentType: match.documentType,
+                isNewCategory: !knownCategories.contains(normalizedCategoryKey(match.category))
+            )
+            acc.score += match.score
+            if match.score > acc.topicScore {
+                acc.topicScore = match.score
+                acc.documentType = match.documentType
             }
+            acc.addReason(match.reason)
             scored[key] = acc
         }
 
-        // 3) Keyword heuristics for known taxonomy
-        for rule in KeywordRules.rules {
-            guard tokens.contains(where: { rule.keywords.contains($0) }) else { continue }
-            let year = (rule.preferYear || detectedYear != nil) ? detectedYear : nil
-            let key = destinationKey(space: rule.space, category: rule.category, year: year)
-            var acc = scored[key] ?? Accumulator(
-                space: rule.space,
-                category: rule.category,
-                year: year,
-                documentType: rule.documentType,
-                isNewCategory: false
-            )
-            acc.score += rule.weight
-            acc.year = year
-            acc.reasons.insert(rule.reason)
-            acc.documentType = rule.documentType
-            scored[key] = acc
-        }
-
-        // 4) Propose extra / new categories when content points outside the default set
-        for proposal in NewCategoryRules.proposals {
-            guard tokens.contains(where: { proposal.keywords.contains($0) }) else { continue }
-            let exists = knownCategories.contains(normalizedCategoryKey(proposal.category))
-            let year = (proposal.preferYear || detectedYear != nil) ? detectedYear : nil
-            let key = destinationKey(space: proposal.space, category: proposal.category, year: year)
-            var acc = scored[key] ?? Accumulator(
-                space: proposal.space,
-                category: proposal.category,
-                year: year,
-                documentType: proposal.documentType,
-                isNewCategory: !exists
-            )
-            acc.score += proposal.weight
-            acc.year = year
-            acc.isNewCategory = !exists
-            acc.reasons.insert(exists ? proposal.reason : "new category · \(proposal.reason)")
-            acc.documentType = proposal.documentType
-            scored[key] = acc
-        }
-
-        // 5) If nothing strong matched, invent a category from distinctive document tokens
+        // 4) If nothing strong matched, invent a category from distinctive document tokens
         let bestScore = scored.values.map(\.score).max() ?? 0
         if bestScore < 1.6, let invented = inventCategory(from: tokens, title: title, known: knownCategories) {
             let year = detectedYear
@@ -187,7 +173,7 @@ public enum ClassificationSuggester {
                 SuggestionSanitizer.isAcceptableCategory(acc.category)
                     && SuggestionSanitizer.isAcceptableDocumentType(acc.documentType)
             }
-            .sorted { $0.score > $1.score }
+            .sorted { ($0.score, $1.category) > ($1.score, $0.category) }
             .prefix(limit)
             .map { acc in
                 let type = cleanedDocumentType(acc.documentType)
@@ -198,6 +184,7 @@ public enum ClassificationSuggester {
                     documentType: type,
                     shortTitle: cleanedDisplayTitle(title, document: document),
                     confidence: min(acc.score / 6.0, 1.0),
+                    score: acc.score,
                     reason: {
                         var parts = Array(acc.reasons.prefix(2))
                         if let y = FolderSchema.normalizedYear(acc.year) {
@@ -280,7 +267,6 @@ public enum ClassificationSuggester {
             document.notes,
             document.ocrText
         ].joined(separator: "\n")
-        let tokens = TextFeatures.tokens(from: fullText)
 
         var tags: [String] = []
         var seen = Set<String>()
@@ -293,7 +279,8 @@ public enum ClassificationSuggester {
             tags.append(tag)
         }
 
-        for cue in TagCues.cues where tokens.contains(where: { cue.keywords.contains($0) }) {
+        let text = NormalizedText(fullText)
+        for cue in TagCues.cues where text.containsAny(cue.terms) {
             add(cue.label)
         }
 
@@ -415,6 +402,7 @@ public enum ClassificationSuggester {
         let candidates = tokens
             .filter {
                 $0.count >= 5
+                    && !$0.hasPrefix("sender:")
                     && !blocked.contains($0)
                     && $0.rangeOfCharacter(from: .decimalDigits) == nil
                     && SuggestionSanitizer.isAcceptableLabel($0)
@@ -440,10 +428,6 @@ public enum ClassificationSuggester {
         return (space, category, "document")
     }
 
-    private static func preferYear(from other: DocumentRecord, tokens: Set<String>) -> Int? {
-        FolderSchema.normalizedYear(TextFeatures.detectYear(in: tokens) ?? other.year)
-    }
-
     private static func inferredType(from filename: String) -> String? {
         let parts = (filename as NSString).deletingPathExtension.split(separator: "__")
         guard parts.count >= 2 else { return nil }
@@ -465,11 +449,44 @@ public enum ClassificationSuggester {
         var documentType: String
         var isNewCategory: Bool = false
         var score: Double = 0
-        var reasons: Set<String> = []
+        var similarity: Double = 0
+        var topicScore: Double = 0
+        var reasons: [String] = []
+
+        mutating func addReason(_ reason: String) {
+            if !reasons.contains(reason) { reasons.append(reason) }
+        }
     }
 }
 
 // MARK: - Text features
+
+/// Remembers the words of each document, because every suggestion compares against the whole library.
+public final class TokenCache: @unchecked Sendable {
+    private struct Entry {
+        let indexedAt: Date
+        let tokens: Set<String>
+    }
+
+    private var entries: [String: Entry] = [:]
+    private let lock = NSLock()
+
+    public init() {}
+
+    func tokens(of document: DocumentRecord) -> Set<String> {
+        lock.lock()
+        let cached = entries[document.id]
+        lock.unlock()
+        if let cached, cached.indexedAt == document.indexedAt { return cached.tokens }
+
+        let text = [document.filename, document.title, document.notes, document.ocrText].joined(separator: "\n")
+        let entry = Entry(indexedAt: document.indexedAt, tokens: TextFeatures.tokens(from: text))
+        lock.lock()
+        entries[document.id] = entry
+        lock.unlock()
+        return entry.tokens
+    }
+}
 
 /// Public entry point for extracting a calendar year from document text.
 public enum DocumentDateParser {
@@ -477,8 +494,17 @@ public enum DocumentDateParser {
         FolderSchema.normalizedYear(TextFeatures.detectYear(from: text))
     }
 
+    /// The document's own text decides, then the title and covering email, then the filename.
     public static func year(in document: DocumentRecord) -> Int? {
-        year(from: [document.filename, document.title, document.notes, document.ocrText].joined(separator: "\n"))
+        year(from: document.ocrText)
+            ?? year(from: [document.title, document.notes].joined(separator: "\n"))
+            ?? year(from: withoutImportDate(document.filename))
+    }
+
+    /// An Inbox filename starts with the day it was imported, which says nothing about the document.
+    private static func withoutImportDate(_ filename: String) -> String {
+        guard FolderSchema.documentType(fromFilename: filename) == nil else { return filename }
+        return filename.replacingOccurrences(of: #"^\d{4}-\d{2}-\d{2}__"#, with: "", options: .regularExpression)
     }
 }
 
@@ -486,6 +512,11 @@ enum TextFeatures {
     static let stopwords: Set<String> = [
         "de", "het", "een", "van", "en", "voor", "met", "op", "aan", "bij", "is", "te", "dat", "die",
         "the", "and", "for", "with", "from", "this", "that", "your", "you", "are", "was", "were",
+        "geachte", "heer", "mevrouw", "beste", "vriendelijke", "groeten", "hoogachtend", "gelieve", "graag", "dank",
+        "niet", "geen", "deze", "dit", "wij", "ons", "onze", "uw", "jouw", "jij", "zij", "hun", "zijn", "bent",
+        "worden", "wordt", "werd", "hebben", "heeft", "hebt", "kan", "kunt", "kunnen", "zal", "zullen", "moet", "moeten",
+        "door", "naar", "uit", "over", "ook", "als", "maar", "meer", "nog", "dan", "wel", "per", "tot", "tussen", "onder",
+        "hier", "daar", "alle", "andere", "via", "indien", "volgens", "tijdens", "datum", "pagina", "nummer", "telefoon",
         "le", "la", "les", "des", "une", "un", "du", "au", "aux", "et", "pour", "dans",
         "pdf", "page", "www", "http", "https", "com", "be", "nl", "fr", "document", "import", "scan", "photo"
     ]
@@ -500,7 +531,20 @@ enum TextFeatures {
             result.insert(token)
             // Keep short alphanumeric codes like KBC, BTW if length 3+
         }
+        if let sender = senderToken(from: text) { result.insert(sender) }
         return result
+    }
+
+    /// `sender:engie.be` from the "Van:" line of an imported email. Private mail providers say
+    /// nothing about the document, so they are skipped.
+    static func senderToken(from text: String) -> String? {
+        let pattern = #"(?m)^Van: .*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})"#
+        guard let domain = matches(pattern, in: text).first?.lowercased() else { return nil }
+        let privateProviders: Set<String> = [
+            "gmail.com", "googlemail.com", "hotmail.com", "hotmail.be", "outlook.com", "outlook.be", "live.be", "live.com",
+            "msn.com", "yahoo.com", "icloud.com", "me.com", "telenet.be", "skynet.be", "proximus.be", "proton.me", "protonmail.com",
+        ]
+        return privateProviders.contains(domain) ? nil : "sender:\(domain)"
     }
 
     static func jaccard(_ a: Set<String>, _ b: Set<String>) -> Double {
@@ -511,12 +555,14 @@ enum TextFeatures {
         return Double(inter) / Double(union)
     }
 
-    static func detectYear(in tokens: Set<String>) -> Int? {
-        detectYear(from: tokens.joined(separator: " "))
-    }
-
     /// Pull a calendar year from document text using real date patterns (BE/EU + ISO).
-    static func detectYear(from text: String) -> Int? {
+    static func detectYear(from fullText: String) -> Int? {
+        // A validity end date says when the document stops counting, not when it was made.
+        let text = fullText.replacingOccurrences(
+            of: #"(?i)(?:geldig\s+tot(?:\s+en\s+met)?|valable\s+jusqu.au|valid\s+until)\s*:?\s*[\d./-]+"#,
+            with: " ",
+            options: .regularExpression
+        )
         let current = Calendar.current.component(.year, from: Date())
         let range = 1990...(current + 1)
         var scores: [Int: Int] = [:]
@@ -556,8 +602,8 @@ enum TextFeatures {
             if let y = Int(match) { consider(y, weight: 2) }
         }
 
-        // Standalone years (weaker)
-        for match in matches(#"\b((?:19|20)\d{2})\b"#, in: text) {
+        // Standalone years (weaker). 2000-2060 followed by "Antwerpen" is a postcode.
+        for match in matches(#"\b((?:19|20)\d{2})\b(?!\s+Antwerpen)"#, in: text) {
             if let y = Int(match) { consider(y, weight: 1) }
         }
 
@@ -585,6 +631,7 @@ enum TextFeatures {
         let all = Array(tokens(from: text))
         return all
             .sorted { lhs, rhs in
+                if lhs.hasPrefix("sender:") != rhs.hasPrefix("sender:") { return lhs.hasPrefix("sender:") }
                 if lhs.count != rhs.count { return lhs.count > rhs.count }
                 return lhs < rhs
             }
@@ -597,26 +644,26 @@ enum TextFeatures {
 
 private enum TagCues {
     struct Cue {
-        let keywords: Set<String>
+        let terms: [Term]
         let label: String
     }
 
     static let cues: [Cue] = [
-        Cue(keywords: ["factuur", "invoice"], label: "Factuur"),
-        Cue(keywords: ["creditnota", "creditnote"], label: "Creditnota"),
-        Cue(keywords: ["btw", "vat"], label: "BTW"),
-        Cue(keywords: ["rsvz"], label: "RSVZ"),
-        Cue(keywords: ["rsz"], label: "RSZ"),
-        Cue(keywords: ["aanslagbiljet", "personenbelasting", "belasting", "tax"], label: "Belasting"),
-        Cue(keywords: ["verzekering", "verzekeringspolis", "polis", "insurance"], label: "Verzekering"),
-        Cue(keywords: ["loonfiche", "loonbrief", "payslip"], label: "Loonfiche"),
-        Cue(keywords: ["jaarrekening", "balans"], label: "Jaarrekening"),
-        Cue(keywords: ["identiteitskaart", "eid", "paspoort", "rijbewijs"], label: "Identiteit"),
-        Cue(keywords: ["iban", "bankafschrift", "bank"], label: "Bank"),
-        Cue(keywords: ["huur", "huurcontract", "hypotheek"], label: "Huur"),
-        Cue(keywords: ["contract", "overeenkomst", "agreement"], label: "Contract"),
-        Cue(keywords: ["fluvius", "engie", "luminus", "elektriciteit"], label: "Nuts"),
-        Cue(keywords: ["fod", "financien", "financiën", "finances"], label: "FOD"),
+        Cue(terms: ["*factuur", "*facturen", "invoice"], label: "Factuur"),
+        Cue(terms: ["*creditnota*", "credit note", "creditnote"], label: "Creditnota"),
+        Cue(terms: ["btw", "vat"], label: "BTW"),
+        Cue(terms: ["rsvz"], label: "RSVZ"),
+        Cue(terms: ["rsz"], label: "RSZ"),
+        Cue(terms: ["*aanslagbiljet*", "*belastingaangifte*", "*personenbelasting*", "belasting", "tax"], label: "Belasting"),
+        Cue(terms: ["*verzekering*", "polis", "insurance"], label: "Verzekering"),
+        Cue(terms: ["*loonfiche*", "*loonbrief*", "payslip"], label: "Loonfiche"),
+        Cue(terms: ["*jaarrekening*", "balans"], label: "Jaarrekening"),
+        Cue(terms: ["*identiteitskaart*", "eid", "paspoort", "*rijbewijs*"], label: "Identiteit"),
+        Cue(terms: ["*bankafschrift*", "*rekeninguittreksel*", "bank"], label: "Bank"),
+        Cue(terms: ["huur", "*huurcontract*", "*huurovereenkomst*", "*hypotheek*"], label: "Huur"),
+        Cue(terms: ["contract", "*overeenkomst", "agreement"], label: "Contract"),
+        Cue(terms: ["fluvius", "engie", "luminus", "*elektriciteit*", "*aardgas*"], label: "Nuts"),
+        Cue(terms: ["fod", "financien", "finances"], label: "FOD"),
     ]
 }
 
@@ -735,66 +782,4 @@ public enum SuggestionSanitizer {
         }
         return shortCaps.count >= 2 && shortCaps.count == words.count
     }
-}
-
-// MARK: - Extra / new category proposals (outside default taxonomy)
-
-private enum NewCategoryRules {
-    struct Proposal {
-        let keywords: Set<String>
-        let space: DocumentSpace
-        let category: String
-        let documentType: String
-        let weight: Double
-        let preferYear: Bool
-        let reason: String
-    }
-
-    static let proposals: [Proposal] = [
-        Proposal(keywords: ["elektriciteit", "electricity", "gas", "waterfactuur", "fluvius", "engie", "luminus", "totalenergies", "nutsvoorziening"], space: .personal, category: "Utilities", documentType: "bill", weight: 2.3, preferYear: true, reason: "energy/utilities keywords"),
-        Proposal(keywords: ["proximus", "telenet", "orange", "mobile", "telecom", "abonnement", "simkaart"], space: .personal, category: "Telecom", documentType: "bill", weight: 2.2, preferYear: true, reason: "telecom keywords"),
-        Proposal(keywords: ["pensioen", "pension", "pensioensparen", "vapo", "tak21", "tak23"], space: .personal, category: "Pension", documentType: "pension", weight: 2.2, preferYear: true, reason: "pension keywords"),
-        Proposal(keywords: ["advocaat", "notarisakte", "rechtbank", "dagvaarding", "vonnis", "legal", "lawyer"], space: .personal, category: "Legal", documentType: "legal", weight: 2.1, preferYear: false, reason: "legal keywords"),
-        Proposal(keywords: ["vlucht", "flight", "hotel", "booking", "reise", "travel", "treinbiljet", "eurostar"], space: .personal, category: "Travel", documentType: "travel", weight: 2.0, preferYear: true, reason: "travel keywords"),
-        Proposal(keywords: ["garantie", "warranty", "aankoopbewijs", "receipt", "kassaticket"], space: .personal, category: "Purchases", documentType: "receipt", weight: 1.9, preferYear: true, reason: "purchase/receipt keywords"),
-        Proposal(keywords: ["lidgeld", "membership", "club", "abonnementskaart"], space: .personal, category: "Memberships", documentType: "membership", weight: 1.8, preferYear: true, reason: "membership keywords"),
-        Proposal(keywords: ["schenking", "gift", "donatie", "donation"], space: .personal, category: "Donations", documentType: "donation", weight: 1.8, preferYear: true, reason: "donation keywords"),
-        Proposal(keywords: ["attest", "certificate", "vergunning", "permit", "machtiging"], space: .personal, category: "Certificates", documentType: "certificate", weight: 1.9, preferYear: false, reason: "certificate/permit keywords"),
-        Proposal(keywords: ["huisdier", "dierenarts", "veterinarian", "pet"], space: .personal, category: "Pets", documentType: "vet", weight: 2.0, preferYear: false, reason: "pet keywords"),
-        Proposal(keywords: ["octrooi", "patent", "merk", "trademark", "ip"], space: .bv, category: "IntellectualProperty", documentType: "ip", weight: 2.1, preferYear: false, reason: "IP keywords"),
-        Proposal(keywords: ["subsidie", "grant", "vlaio", "kmo"], space: .bv, category: "Grants", documentType: "grant", weight: 2.0, preferYear: true, reason: "grant/subsidy keywords"),
-        Proposal(keywords: ["huurwaarborg", "rental", "property", "vastgoed"], space: .bv, category: "RealEstate", documentType: "property", weight: 1.9, preferYear: false, reason: "real-estate keywords"),
-        Proposal(keywords: ["software", "saas", "licentie", "license", "aws", "azure"], space: .bv, category: "Software", documentType: "license", weight: 1.8, preferYear: true, reason: "software/SaaS keywords"),
-    ]
-}
-
-// MARK: - Bootstrap keyword rules
-
-private enum KeywordRules {
-    struct Rule {
-        let keywords: Set<String>
-        let space: DocumentSpace
-        let category: String
-        let documentType: String
-        let weight: Double
-        let preferYear: Bool
-        let reason: String
-    }
-
-    static let rules: [Rule] = [
-        Rule(keywords: ["verzekering", "verzekeringspolis", "polis", "insurance", "assurance", "premie"], space: .personal, category: "Insurance", documentType: "policy", weight: 2.2, preferYear: false, reason: "insurance keywords"),
-        Rule(keywords: ["aanslagbiljet", "belasting", "tax", "ipp", "personenbelasting", "taxatie"], space: .personal, category: "Tax", documentType: "tax", weight: 2.4, preferYear: true, reason: "tax keywords"),
-        Rule(keywords: ["btw", "vat", "jaarrekening", "balans", "boekhoud", "accounting"], space: .bv, category: "Tax", documentType: "tax", weight: 2.3, preferYear: true, reason: "BV tax/accounting keywords"),
-        Rule(keywords: ["factuur", "invoice", "creditnota"], space: .bv, category: "Invoices", documentType: "invoice", weight: 2.0, preferYear: true, reason: "invoice keywords"),
-        Rule(keywords: ["statuten", "aandeelhouders", "governance", "notulen", "bestuur"], space: .bv, category: "Governance", documentType: "governance", weight: 2.2, preferYear: false, reason: "governance keywords"),
-        Rule(keywords: ["rsz", "rsvz", "sociale", "secrétariat", "socialsecretariat", "loonfiche"], space: .bv, category: "SocialSecretariat", documentType: "social", weight: 2.2, preferYear: true, reason: "social secretariat keywords"),
-        Rule(keywords: ["bank", "rekening", "iban", "bankafschrift", "statement", "kbc", "belfius", "ing"], space: .personal, category: "Banking", documentType: "statement", weight: 1.6, preferYear: true, reason: "banking keywords"),
-        Rule(keywords: ["school", "rapport", "inschrijving", "tuition", "ouderbijdrage"], space: .personal, category: "School", documentType: "school", weight: 2.0, preferYear: true, reason: "school keywords"),
-        Rule(keywords: ["huur", "lease", "hypotheek", "notaris", "akte", "kadaster", "woning"], space: .personal, category: "Housing", documentType: "housing", weight: 2.0, preferYear: false, reason: "housing keywords"),
-        Rule(keywords: ["identiteitskaart", "paspoort", "rijbewijs", "eidas"], space: .personal, category: "Identity", documentType: "id", weight: 2.4, preferYear: false, reason: "identity keywords"),
-        Rule(keywords: ["ziekenhuis", "dokter", "apotheek", "mutualiteit", "ziekteverzekering"], space: .personal, category: "Health", documentType: "health", weight: 2.0, preferYear: false, reason: "health keywords"),
-        Rule(keywords: ["voertuig", "auto", "div", "keuring", "verzekeringsbewijs"], space: .personal, category: "Vehicles", documentType: "vehicle", weight: 1.8, preferYear: false, reason: "vehicle keywords"),
-        Rule(keywords: ["loonbrief", "payroll", "werkgever", "arbeidscontract"], space: .personal, category: "Work", documentType: "payroll", weight: 2.0, preferYear: true, reason: "work keywords"),
-        Rule(keywords: ["contract", "overeenkomst", "agreement"], space: .bv, category: "Contracts", documentType: "contract", weight: 1.5, preferYear: false, reason: "contract keywords"),
-    ]
 }

@@ -109,6 +109,7 @@ public struct DocumentRecord: Identifiable, Hashable, Codable, Sendable {
     public var indexedAt: Date
     public var paymentStatus: PaymentStatus
     public var paidAt: Date?
+    public var filingState: FilingState
 
     public init(
         id: String = UUID().uuidString,
@@ -131,7 +132,8 @@ public struct DocumentRecord: Identifiable, Hashable, Codable, Sendable {
         modifiedAt: Date = Date(),
         indexedAt: Date = Date(),
         paymentStatus: PaymentStatus = .notApplicable,
-        paidAt: Date? = nil
+        paidAt: Date? = nil,
+        filingState: FilingState = .manual
     ) {
         self.id = id
         self.relativePath = relativePath
@@ -155,6 +157,7 @@ public struct DocumentRecord: Identifiable, Hashable, Codable, Sendable {
         self.indexedAt = indexedAt
         self.paymentStatus = paymentStatus
         self.paidAt = paidAt
+        self.filingState = filingState
     }
 
     public var isInbox: Bool {
@@ -224,6 +227,8 @@ public struct DocumentFilter: Hashable, Sendable {
     public var inboxOnly: Bool
     public var favoritesOnly: Bool
     public var archiveOnly: Bool
+    /// Filed automatically and not confirmed yet.
+    public var autoFiledOnly: Bool
     public var expiringWithinDays: Int?
 
     public init(
@@ -234,6 +239,7 @@ public struct DocumentFilter: Hashable, Sendable {
         inboxOnly: Bool = false,
         favoritesOnly: Bool = false,
         archiveOnly: Bool = false,
+        autoFiledOnly: Bool = false,
         expiringWithinDays: Int? = nil
     ) {
         self.query = query
@@ -243,6 +249,7 @@ public struct DocumentFilter: Hashable, Sendable {
         self.inboxOnly = inboxOnly
         self.favoritesOnly = favoritesOnly
         self.archiveOnly = archiveOnly
+        self.autoFiledOnly = autoFiledOnly
         self.expiringWithinDays = expiringWithinDays
     }
 }

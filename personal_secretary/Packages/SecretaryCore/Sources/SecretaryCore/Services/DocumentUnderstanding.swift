@@ -81,10 +81,13 @@ public enum DocumentUnderstanding {
     ) -> Bool {
         let type = (documentType ?? "").lowercased()
         if type.contains("invoice") || type.contains("factuur") || type == "bill" { return true }
-        if tags.contains(where: { ["factuur", "invoice", "unpaid", "paid"].contains($0.lowercased()) }) {
-            return true
-        }
+        if tags.contains(where: { ["unpaid", "paid"].contains($0.lowercased()) }) { return true }
         if category?.localizedCaseInsensitiveContains("invoice") == true { return true }
+        // A policy or payslip that merely mentions a "factuur" is not something to pay.
+        if ["tax", "policy", "statement", "payroll", "contract", "id", "governance", "social", "pension"].contains(type) {
+            return false
+        }
+        if tags.contains(where: { ["factuur", "invoice"].contains($0.lowercased()) }) { return true }
         let hay = text.lowercased()
         return hay.contains("factuur") || hay.contains("invoice") || hay.contains("creditnota")
     }
@@ -96,12 +99,13 @@ public enum DocumentUnderstanding {
         preferredType: String? = nil,
         preferredTags: [String]? = nil
     ) -> StructuredDocumentFields {
+        // The document's own text goes first so its dates and amounts win over the covering email.
         let blob = [
+            document.ocrText,
             document.originalFilename,
             document.filename,
             document.title,
-            document.notes,
-            document.ocrText
+            document.notes
         ].joined(separator: "\n")
 
         let inferredType = FolderSchema.documentType(fromFilename: document.filename)
@@ -120,7 +124,9 @@ public enum DocumentUnderstanding {
 
         let generated = ClassificationSuggester.suggestedTitle(for: document)
         var title = cleanedPreferred ?? generated
-        if title == "Document" || DocumentTitleGenerator.looksGeneric(title, filename: document.filename, originalFilename: document.originalFilename) {
+        let isEmailSubject = title == DocumentTitleGenerator.emailSubject(in: document.ocrText)
+        if title == "Document" || (!isEmailSubject
+            && DocumentTitleGenerator.looksGeneric(title, filename: document.filename, originalFilename: document.originalFilename)) {
             if let correspondent, let composed = composedTitle(type: type, correspondent: correspondent) {
                 title = composed
             }
@@ -251,47 +257,92 @@ public enum DocumentUnderstanding {
         return DocumentTitleGenerator.correspondentHint(from: ocrText)
     }
 
+    /// The amount to pay, else the total including VAT, else the first amount with a label.
     static func parseAmount(from text: String) -> Decimal? {
-        let pattern = #"(?i)(?:totaal\s*(?:te\s*betalen)?|te\s*betalen|bedrag|amount|total|eur|€)\s*[:=]?\s*€?\s*([0-9]{1,3}(?:\.[0-9]{3})*,[0-9]{2}|[0-9]+[.,][0-9]{2})"#
-        guard let raw = firstCapture(pattern, in: text) else { return nil }
-        return decimal(from: raw)
-    }
-
-    static func parseDueDate(from text: String) -> Date? {
-        let pattern = #"(?i)(?:vervaldatum|vervalt(?:\s*op)?|due(?:\s*date)?|te\s*betalen\s*voor|uiterste\s*datum)\s*[:=]?\s*([0-9]{1,2}[-/.][0-9]{1,2}[-/.][0-9]{2,4}|[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2})"#
-        guard let raw = firstCapture(pattern, in: text) else { return nil }
-        return parseFlexibleDate(raw)
-    }
-
-    static func parseDocumentDate(from text: String) -> Date? {
-        let pattern = #"(?i)(?:factuurdatum|invoice\s*date|documentdatum|datum)\s*[:=]?\s*([0-9]{1,2}[-/.][0-9]{1,2}[-/.][0-9]{2,4}|[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2})"#
-        if let raw = firstCapture(pattern, in: text), let date = parseFlexibleDate(raw) {
-            return date
-        }
-        return parseFlexibleDate(firstCapture(
-            #"\b((?:19|20)\d{2}[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01]))\b"#,
-            in: String(text.prefix(400))
-        ) ?? "")
-    }
-
-    static func parseFlexibleDate(_ raw: String) -> Date? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let formats = ["yyyy-MM-dd", "yyyy/MM/dd", "yyyy.MM.dd", "dd-MM-yyyy", "dd/MM/yyyy", "dd.MM.yyyy", "dd-MM-yy", "dd/MM/yy"]
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        for format in formats {
-            formatter.dateFormat = format
-            if let date = formatter.date(from: trimmed) {
-                return date
+        let number = #"([0-9]{1,3}(?:[. ][0-9]{3})+,[0-9]{2}|[0-9]+[.,][0-9]{2})(?![0-9])"#
+        let labels = [
+            #"(?:te\s+betalen(?:\s+bedrag)?|openstaand\s+(?:bedrag|saldo)|verschuldigd\s+bedrag|amount\s+due)"#,
+            #"(?:totaal|total)\s*(?:bedrag\s*)?(?:incl\.?|inclusief)(?:\s*[0-9]{1,2}\s*%)?(?:\s*(?:btw|vat))?"#,
+            #"(?:totaal|bedrag|amount|total|eur|€)"#,
+        ]
+        for label in labels {
+            if let raw = firstCapture("(?i)" + label + #"[^0-9]{0,25}?"# + number, in: text) {
+                return decimal(from: raw)
             }
         }
         return nil
     }
 
+    private static let dateValue =
+        #"([0-9]{1,2}[-/.][0-9]{1,2}[-/.][0-9]{2,4}|[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}|[0-9]{1,2}\s+\p{L}{3,9}\.?\s+[0-9]{4})"#
+
+    static func parseDueDate(from text: String) -> Date? {
+        let label = #"(?i)\b(?:vervaldatum|vervaldag|vervalt(?:\s*op)?|due(?:\s*date)?|(?:te\s*betalen|betaalbaar)\s*(?:voor|vóór|tegen|tot|uiterlijk(?:\s*op)?)|uiterste\s*(?:betaal)?datum|uiterlijk(?:\s*op)?|geldig\s*tot(?:\s*en\s*met)?)\s*[:=]?\s*"#
+        return firstCapture(label + dateValue, in: text).flatMap(parseFlexibleDate)
+    }
+
+    static func parseDocumentDate(from text: String) -> Date? {
+        let label = #"(?i)\b(?:factuurdatum|invoice\s*date|documentdatum|datum(?:\s*(?:van\s*)?(?:afgifte|uitgifte|opmaak|verzending))?|ontvangen)\s*[:=]?\s*"#
+        if let date = firstCapture(label + dateValue, in: text).flatMap(parseFlexibleDate) {
+            return date
+        }
+        return letterheadDate(in: String(text.prefix(600)))
+    }
+
+    /// First plausible date in the letterhead ("Antwerpen, 15 maart 2024"), skipping birth and expiry dates.
+    private static func letterheadDate(in text: String) -> Date? {
+        guard let regex = try? NSRegularExpression(pattern: #"(?<![0-9.])"# + dateValue) else { return nil }
+        for match in regex.matches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) {
+            guard let range = Range(match.range(at: 1), in: text), let date = parseFlexibleDate(String(text[range])) else { continue }
+            let lead = text[..<range.lowerBound].suffix(30).lowercased()
+            if ["geboren", "geboorte", "verval", "geldig", "uiterlijk", "uiterste", "betalen", "betaaldatum"].contains(where: lead.contains) { continue }
+            return date
+        }
+        return nil
+    }
+
+    /// `15/03/2024`, `15-03-24`, `2024-03-15` or `15 maart 2024` (Dutch, French and English month names).
+    static func parseFlexibleDate(_ raw: String) -> Date? {
+        let parts = raw.lowercased()
+            .split { $0.isWhitespace || "-/.".contains($0) }
+            .map(String.init)
+        guard parts.count == 3 else { return nil }
+        let day: Int?, month: Int?, year: Int?
+        if parts[0].count == 4 {
+            (year, month, day) = (Int(parts[0]), Int(parts[1]), Int(parts[2]))
+        } else {
+            (day, month, year) = (Int(parts[0]), Int(parts[1]) ?? monthNumber(parts[1]), fullYear(parts[2]))
+        }
+        guard let day, let month, let year, (1900...2100).contains(year) else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let components = DateComponents(year: year, month: month, day: day)
+        guard let date = calendar.date(from: components),
+              calendar.dateComponents([.year, .month, .day], from: date) == components else { return nil }
+        return date
+    }
+
+    private static func fullYear(_ text: String) -> Int? {
+        guard let value = Int(text) else { return nil }
+        switch text.count {
+        case 4: return value
+        case 2: return value < 70 ? 2000 + value : 1900 + value
+        default: return nil
+        }
+    }
+
+    private static func monthNumber(_ name: String) -> Int? {
+        let folded = name.folding(options: .diacriticInsensitive, locale: Locale(identifier: "nl_BE"))
+        let prefixes: [(String, Int)] = [
+            ("jan", 1), ("feb", 2), ("fev", 2), ("maa", 3), ("mrt", 3), ("mar", 3), ("apr", 4), ("avr", 4),
+            ("mei", 5), ("may", 5), ("mai", 5), ("jun", 6), ("juin", 6), ("jul", 7), ("juil", 7),
+            ("aug", 8), ("aou", 8), ("sep", 9), ("okt", 10), ("oct", 10), ("nov", 11), ("dec", 12),
+        ]
+        return prefixes.first { folded.hasPrefix($0.0) }?.1
+    }
+
     static func decimal(from raw: String) -> Decimal? {
-        var normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: " ", with: "")
         if normalized.contains(",") {
             normalized = normalized.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".")
         }
