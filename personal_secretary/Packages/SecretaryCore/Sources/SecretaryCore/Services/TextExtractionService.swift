@@ -84,19 +84,20 @@ public enum TextExtractionService {
         return parts.joined(separator: "\n")
     }
 
-    private static func rasterizePDFPage(_ page: PDFPage) -> CGImage? {
+    /// Upright bitmap of a page. Scanners often store pages rotated, or sized in pixels instead of points.
+    static func rasterizePDFPage(_ page: PDFPage) -> CGImage? {
         let bounds = page.bounds(for: .mediaBox)
-        let scale: CGFloat = 2
-        let width = Int((bounds.width * scale).rounded(.down))
-        let height = Int((bounds.height * scale).rounded(.down))
-        guard width >= 1, height >= 1 else {
+        let isSideways = page.rotation % 180 != 0
+        let size = isSideways ? CGSize(width: bounds.height, height: bounds.width) : bounds.size
+        let longestSide = max(size.width, size.height)
+        guard longestSide >= 1 else {
             NSLog("Secretary: skip OCR raster for empty PDF page")
             return nil
         }
-        guard width <= 4096, height <= 4096 else {
-            NSLog("Secretary: skip OCR raster for oversized PDF page \(width)x\(height)")
-            return nil
-        }
+        let scale = min(3, 4096 / longestSide)
+        let width = Int((size.width * scale).rounded(.down))
+        let height = Int((size.height * scale).rounded(.down))
+        guard width >= 1, height >= 1 else { return nil }
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         guard let context = CGContext(
             data: nil,
@@ -109,11 +110,9 @@ public enum TextExtractionService {
         ) else { return nil }
         context.setFillColor(gray: 1, alpha: 1)
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        context.saveGState()
-        context.translateBy(x: 0, y: CGFloat(height))
-        context.scaleBy(x: scale, y: -scale)
+        // Bitmap contexts and PDF pages both have their origin at the bottom left, so no flip here.
+        context.scaleBy(x: scale, y: scale)
         page.draw(with: .mediaBox, to: context)
-        context.restoreGState()
         return context.makeImage()
     }
 
