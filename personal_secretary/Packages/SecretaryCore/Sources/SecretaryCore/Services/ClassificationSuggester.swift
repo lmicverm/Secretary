@@ -498,12 +498,17 @@ public enum DocumentDateParser {
     public static func year(in document: DocumentRecord) -> Int? {
         year(from: document.ocrText)
             ?? year(from: [document.title, document.notes].joined(separator: "\n"))
-            ?? year(from: withoutImportDate(document.filename))
+            ?? year(from: filenameWithoutImportDate(document))
     }
 
-    /// An Inbox filename starts with the day it was imported, which says nothing about the document.
-    private static func withoutImportDate(_ filename: String) -> String {
-        guard FolderSchema.documentType(fromFilename: filename) == nil else { return filename }
+    /// The date in front of a filename is the import day for Inbox files and for undated documents
+    /// that were filed and sent back. That day says nothing about the document.
+    private static func filenameWithoutImportDate(_ document: DocumentRecord) -> String {
+        let filename = document.filename
+        let importDay = FolderSchema.makeFilename(
+            date: document.createdAt, documentType: "", shortTitle: "", pathExtension: ""
+        ).prefix(10)
+        guard FolderSchema.documentType(fromFilename: filename) == nil || filename.hasPrefix(importDay) else { return filename }
         return filename.replacingOccurrences(of: #"^\d{4}-\d{2}-\d{2}__"#, with: "", options: .regularExpression)
     }
 }

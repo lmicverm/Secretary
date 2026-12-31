@@ -90,6 +90,18 @@ final class AutoFilingTests: XCTestCase {
         XCTAssertTrue(try library.search(DocumentFilter(autoFiledOnly: true)).isEmpty)
     }
 
+    func testUndatedDocumentHasNoYearAfterItIsSentBack() throws {
+        let text = "KBC Bank\nRekeninguittreksel\nBeginsaldo 1.200,00 EUR\nEindsaldo 1.350,00 EUR"
+        let imported = try library.importData(Data(text.utf8), filenameHint: "document", pathExtension: "txt")
+        let record = try library.updateMetadata(documentID: imported.id, ocrText: text)
+        XCTAssertNil(DocumentDateParser.year(in: record))
+
+        guard case .filed(let filed) = try library.autoFile(documentID: record.id) else { return XCTFail("not filed") }
+        XCTAssertNil(filed.year)
+        let undone = try library.returnToInbox(documentID: record.id)
+        XCTAssertNil(DocumentDateParser.year(in: undone))
+    }
+
     func testConfirmClearsTheAutomaticMark() throws {
         let record = try add(sample("energy bill"))
         _ = try library.autoFile(documentID: record.id)
