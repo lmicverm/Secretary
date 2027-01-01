@@ -14,7 +14,7 @@ Documents live as a real folder tree (Finder / Files). Classification *is* the p
 
 Double-click [`install-mac.command`](install-mac.command) in Finder. It builds Secretary, puts it in Applications and opens it. Xcode has to be installed but does not need to be open. After an update (`git pull`), double-click it again; your documents and settings stay.
 
-It signs with the team you selected in Xcode, or for this Mac only when there is none. Like Debug, this build uses the local library, not iCloud.
+It signs with the team you selected in Xcode, or for this Mac only when there is none. Without a team, macOS asks for access to the saved mailbox key after each update: enter your Mac password and choose **Always Allow**. Like Debug, this build uses the local library, not iCloud.
 
 ## Open & run from Xcode (Mac, Personal Team)
 
