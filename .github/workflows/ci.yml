@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: personal_secretary
+    steps:
+      - uses: actions/checkout@v4
+      - name: Core tests
+        run: |
+          TZ=Europe/Brussels swift test --package-path Packages/SecretaryCore
+          TZ=America/Los_Angeles swift test --package-path Packages/SecretaryCore
+      - name: Smoke checks
+        run: swift run --package-path Packages/SecretaryCore SecretarySmoke
+      - name: Mac app
+        run: xcodebuild build -project Secretary.xcodeproj -scheme SecretaryMac -destination 'generic/platform=macOS' CODE_SIGNING_ALLOWED=NO -quiet
+      - name: iOS app
+        run: xcodebuild build -project Secretary.xcodeproj -scheme Secretary -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO -quiet

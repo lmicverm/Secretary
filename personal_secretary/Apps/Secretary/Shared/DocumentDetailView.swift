@@ -92,6 +92,7 @@ struct DocumentDetailView: View {
             selectedSuggestionID = nil
             refreshAll()
         }
+        .onChange(of: liveDocument.relativePath) { _, _ in refreshAll() }
         .onChange(of: liveDocument.ocrText) { _, _ in
             reloadSuggestions()
             if isClassifying, selectedSuggestionID == nil {
@@ -99,12 +100,8 @@ struct DocumentDetailView: View {
             }
             applySuggestedTagsIfNeeded()
         }
-        .sheet(isPresented: $showClassify) {
-            ClassifySheet(document: liveDocument)
-                .environmentObject(store)
-                #if os(macOS)
-                .frame(width: 480, height: 560)
-                #endif
+        .sheet(isPresented: $showExtractedText) {
+            extractedTextSheet
         }
     }
 
@@ -211,6 +208,9 @@ struct DocumentDetailView: View {
     private var metaStack: some View {
         VStack(alignment: .leading, spacing: SecretaryTheme.sectionSpacing) {
             header
+            if liveDocument.filingState == .automatic {
+                autoFiledPanel
+            }
             if isClassifying {
                 classifyPanel
             } else {
@@ -279,6 +279,25 @@ struct DocumentDetailView: View {
                         .fill(SecretaryTheme.warnSoft)
                 )
             }
+        }
+    }
+
+    private var autoFiledPanel: some View {
+        SecretaryPanel(tint: SecretaryTheme.accentMuted, stroke: SecretaryTheme.accent.opacity(0.2)) {
+            VStack(alignment: .leading, spacing: SecretaryTheme.spacingMD) {
+                Label("Filed automatically", systemImage: "wand.and.stars")
+                    .font(SecretaryTheme.Typography.captionMedium)
+                    .foregroundStyle(SecretaryTheme.accent)
+                HStack(spacing: SecretaryTheme.spacingSM) {
+                    Button("Looks right") { store.confirmFiling(liveDocument) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(SecretaryTheme.accent)
+                    Button("Back to Inbox") { store.returnToInbox(liveDocument) }
+                        .buttonStyle(.bordered)
+                }
+                .font(SecretaryTheme.Typography.captionMedium)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -1007,6 +1026,14 @@ struct DocumentPreview: View {
                 placeholder
             }
             #endif
+        } else if ["txt", "md", "csv"].contains(ext), let text = try? String(contentsOf: url, encoding: .utf8) {
+            ScrollView {
+                Text(text.prefix(100_000))
+                    .font(SecretaryTheme.Typography.bodySecondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(SecretaryTheme.spacingLG)
+            }
         } else {
             placeholder
         }

@@ -8,8 +8,11 @@ public final class DocumentLibrary: @unchecked Sendable {
     private let index: DocumentIndex
     private let learningStore: ClassificationLearningStore
     private let ignoredPaths: IgnoredPathsStore
+    private let tokenCache = TokenCache()
     private let fileManager: FileManager
     private let queue = DispatchQueue(label: "be.secretary.DocumentLibrary", qos: .userInitiated)
+    private let settingsLock = NSLock()
+    private var settings: AutomationSettings
 
     public init(
         rootURL: URL = LibraryLocation.resolveRoot(),
@@ -26,6 +29,20 @@ public final class DocumentLibrary: @unchecked Sendable {
         self.index = try DocumentIndex(databaseURL: dbURL)
         self.learningStore = ClassificationLearningStore(libraryRoot: rootURL)
         self.ignoredPaths = IgnoredPathsStore(libraryRoot: rootURL)
+        self.settings = AutomationSettings.load(libraryRoot: rootURL)
+    }
+
+    public var automation: AutomationSettings {
+        settingsLock.lock()
+        defer { settingsLock.unlock() }
+        return settings
+    }
+
+    public func saveAutomation(_ newValue: AutomationSettings) throws {
+        settingsLock.lock()
+        defer { settingsLock.unlock() }
+        try newValue.save(libraryRoot: rootURL)
+        settings = newValue
     }
 
     public var indexDatabaseURL: URL {
@@ -43,9 +60,16 @@ public final class DocumentLibrary: @unchecked Sendable {
     // MARK: - Import
 
     /// Move loose files from Drop/ into Inbox/ for classification.
+    /// With a settle time, files that are still growing (a running copy or download) wait for the next scan.
     @discardableResult
-    public func ingestDropFolder() throws -> [DocumentRecord] {
-        try queue.sync {
+    public func ingestDropFolder(settleTime: TimeInterval = 0) throws -> [DocumentRecord] {
+        let sizesBefore = settleTime > 0 ? dropFileSizes() : nil
+        if let sizesBefore {
+            guard !sizesBefore.isEmpty else { return [] }
+            Thread.sleep(forTimeInterval: settleTime)
+        }
+        let sizesNow = sizesBefore == nil ? [:] : dropFileSizes()
+        return try queue.sync {
             try schema.ensureLibraryStructure(at: rootURL, fileManager: fileManager)
             let contents = try fileManager.contentsOfDirectory(
                 at: dropURL,
@@ -56,6 +80,7 @@ public final class DocumentLibrary: @unchecked Sendable {
             for url in contents {
                 let name = url.lastPathComponent
                 if name.hasPrefix("README") { continue }
+                if let sizesBefore, sizesBefore[name] == nil || sizesBefore[name] != sizesNow[name] { continue }
                 var isDir: ObjCBool = false
                 guard fileManager.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { continue }
 
@@ -76,6 +101,19 @@ public final class DocumentLibrary: @unchecked Sendable {
             }
             return imported
         }
+    }
+
+    private func dropFileSizes() -> [String: Int] {
+        let urls = (try? fileManager.contentsOfDirectory(
+            at: dropURL,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        var sizes: [String: Int] = [:]
+        for url in urls where !url.lastPathComponent.hasPrefix("README") {
+            sizes[url.lastPathComponent] = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+        }
+        return sizes
     }
 
     @discardableResult
@@ -108,7 +146,13 @@ public final class DocumentLibrary: @unchecked Sendable {
     }
 
     @discardableResult
-    public func importData(_ data: Data, filenameHint: String, pathExtension: String) throws -> DocumentRecord {
+    public func importData(
+        _ data: Data,
+        filenameHint: String,
+        pathExtension: String,
+        title: String? = nil,
+        notes: String = ""
+    ) throws -> DocumentRecord {
         try queue.sync {
             let filename = FolderSchema.makeFilename(
                 documentType: "scan",
@@ -119,18 +163,30 @@ public final class DocumentLibrary: @unchecked Sendable {
             try CloudFileCoordinator.coordinatedWrite(to: dest, options: .forReplacing) { newURL in
                 try data.write(to: newURL, options: .atomic)
             }
-            return try indexFile(at: dest, preserveMetadata: nil)
+            var record = try indexFile(at: dest, preserveMetadata: nil)
+            guard title != nil || !notes.isEmpty else { return record }
+            record.title = title ?? record.title
+            record.notes = notes
+            try index.upsert(record)
+            return record
         }
     }
 
     // MARK: - Classify
 
+    /// - Parameter automatically: Filed without the user. Such a filing teaches nothing until it is confirmed.
     @discardableResult
-    public func classify(documentID: String, as target: ClassificationTarget) throws -> DocumentRecord {
+    public func classify(
+        documentID: String,
+        as target: ClassificationTarget,
+        automatically: Bool = false
+    ) throws -> DocumentRecord {
         try queue.sync {
             guard var record = try index.fetch(id: documentID) else {
                 throw LibraryError.documentNotFound
             }
+            // The user may have filed it by hand in the meantime.
+            guard !automatically || record.isInbox else { return record }
             let source = rootURL.appendingPathComponent(record.relativePath)
             guard fileManager.fileExists(atPath: source.path) else {
                 throw LibraryError.fileMissing(record.relativePath)
@@ -196,10 +252,78 @@ public final class DocumentLibrary: @unchecked Sendable {
                 record.paymentStatus = .unpaid
             }
             record.tags = record.paymentStatus.syncedTags(record.tags)
+            record.filingState = automatically ? .automatic : .manual
             record.modifiedAt = Date()
             record.indexedAt = Date()
             try index.upsert(record)
-            learningStore.learn(from: record, target: target)
+            if !automatically {
+                learningStore.learn(from: record, target: target)
+            }
+            return record
+        }
+    }
+
+    // MARK: - Automatic filing
+
+    /// Files an Inbox document when the evidence is clear, otherwise leaves it in the Inbox.
+    public func autoFile(documentID: String) throws -> AutoFilingOutcome {
+        guard let record = try index.fetch(id: documentID) else { throw LibraryError.documentNotFound }
+        guard record.isInbox else { return .needsReview("Already filed") }
+        guard record.filingState != .declined else { return .needsReview("Sent back to the Inbox earlier") }
+        guard try duplicates(of: record).isEmpty else { return .needsReview("Possible duplicate") }
+
+        switch AutoFilingPolicy.decide(try suggestions(for: record)) {
+        case .review(let reason):
+            return .needsReview(reason)
+        case .file(let suggestion):
+            let tags = record.tags.isEmpty ? suggestion.tags : record.tags
+            let target = suggestion.asTarget(notes: record.notes, tags: tags, expiryDate: record.expiryDate)
+            return .filed(try classify(documentID: documentID, as: target, automatically: true))
+        }
+    }
+
+    /// Undo an automatic filing. The document goes back to the Inbox and stays there until the user files it.
+    @discardableResult
+    public func returnToInbox(documentID: String) throws -> DocumentRecord {
+        try queue.sync {
+            guard var record = try index.fetch(id: documentID) else { throw LibraryError.documentNotFound }
+            guard !record.isInbox else { return record }
+            let source = rootURL.appendingPathComponent(record.relativePath)
+            guard fileManager.fileExists(atPath: source.path) else { throw LibraryError.fileMissing(record.relativePath) }
+            let dest = uniqueURL(in: inboxURL, filename: record.filename)
+            try CloudFileCoordinator.coordinatedWrite(to: dest, options: .forReplacing) { newURL in
+                try fileManager.moveItem(at: source, to: newURL)
+            }
+            record.relativePath = relativePath(for: dest)
+            record.filename = dest.lastPathComponent
+            record.space = nil
+            record.category = nil
+            record.year = nil
+            if record.paymentStatus == .unpaid { record.paymentStatus = .notApplicable }
+            record.tags = record.paymentStatus.syncedTags(record.tags)
+            record.filingState = .declined
+            record.modifiedAt = Date()
+            record.indexedAt = Date()
+            try index.upsert(record)
+            return record
+        }
+    }
+
+    /// The user agrees with an automatic filing, so similar documents can learn from it.
+    @discardableResult
+    public func confirmFiling(documentID: String) throws -> DocumentRecord {
+        try queue.sync {
+            guard var record = try index.fetch(id: documentID) else { throw LibraryError.documentNotFound }
+            guard record.filingState == .automatic, let space = record.space, let category = record.category else { return record }
+            record.filingState = .manual
+            try index.upsert(record)
+            learningStore.learn(from: record, target: ClassificationTarget(
+                space: space,
+                category: category,
+                year: record.year,
+                documentType: FolderSchema.documentType(fromFilename: record.filename) ?? "document",
+                shortTitle: record.title
+            ))
             return record
         }
     }
@@ -227,6 +351,8 @@ public final class DocumentLibrary: @unchecked Sendable {
             for: document,
             catalog: catalog,
             learning: learningStore,
+            owner: automation.owner,
+            tokenCache: tokenCache,
             limit: limit
         )
     }
@@ -307,6 +433,8 @@ public final class DocumentLibrary: @unchecked Sendable {
 
     public func rebuildIndex(ocrProvider: ((URL) -> String)? = nil) throws -> Int {
         try queue.sync {
+            // Notes, tags, favorites and payment status exist only in the index, so carry them over.
+            let existing = Dictionary(uniqueKeysWithValues: try index.fetchAll().map { ($0.relativePath, $0) })
             try index.clearAll()
             var count = 0
             let enumerator = fileManager.enumerator(
@@ -322,7 +450,7 @@ public final class DocumentLibrary: @unchecked Sendable {
                 let relative = relativePath(for: url)
                 if ignoredPaths.contains(relative) { continue }
                 let ocr = ocrProvider?(url) ?? ""
-                _ = try indexFile(at: url, preserveMetadata: nil, ocrText: ocr)
+                _ = try indexFile(at: url, preserveMetadata: existing[relative], ocrText: ocr)
                 count += 1
             }
             return count

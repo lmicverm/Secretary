@@ -46,9 +46,34 @@ public final class ClassificationLearningStore: @unchecked Sendable {
         }
     }
 
-    public func matchingSignals(tokens: Set<String>) -> [Signal] {
-        queue.sync {
-            signals.filter { tokens.contains($0.token) }
+    /// Evidence for one destination, combined over all matching tokens.
+    public struct DestinationScore: Sendable {
+        public var space: String
+        public var category: String
+        public var year: Int?
+        public var documentType: String?
+        public var score: Double
+    }
+
+    /// A token filed under several destinations says little, so each signal is scaled by its share.
+    /// The total is capped below the auto-filing threshold: learning alone never files a document.
+    public func scores(tokens: Set<String>) -> [DestinationScore] {
+        let matching = queue.sync { signals.filter { tokens.contains($0.token) } }
+        let totals = Dictionary(grouping: matching, by: \.token).mapValues { $0.reduce(0) { $0 + $1.weight } }
+        return Dictionary(grouping: matching) { "\($0.space)/\($0.category)" }.values.map { group in
+            let score = group.reduce(0.0) { sum, signal in
+                let share = Double(signal.weight) / Double(max(totals[signal.token] ?? 1, 1))
+                let boost = signal.token.hasPrefix("sender:") ? 3.0 : 1.0
+                return sum + 0.25 * Double(min(signal.weight, 4)) * share * share * boost
+            }
+            let strongest = group.max { $0.weight < $1.weight }!
+            return DestinationScore(
+                space: strongest.space,
+                category: strongest.category,
+                year: strongest.year,
+                documentType: strongest.documentType,
+                score: min(score, 3)
+            )
         }
     }
 

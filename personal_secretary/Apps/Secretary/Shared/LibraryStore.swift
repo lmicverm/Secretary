@@ -10,6 +10,10 @@ import AppKit
 public final class LibraryStore: ObservableObject {
     @Published public private(set) var documents: [DocumentRecord] = []
     @Published public private(set) var inboxCount: Int = 0
+    @Published public private(set) var autoFiledCount: Int = 0
+    @Published public private(set) var automation = AutomationSettings()
+    /// Last problem from a background mail check. Shown next to the mailbox instead of in an alert.
+    @Published public private(set) var mailboxProblem: String?
     @Published public private(set) var personalCategories: [String] = DefaultTaxonomy.personalCategories
     @Published public private(set) var bvCategories: [String] = DefaultTaxonomy.bvCategories
     @Published public var filter = DocumentFilter()
@@ -25,12 +29,53 @@ public final class LibraryStore: ObservableObject {
 
     public private(set) var library: DocumentLibrary?
     private var accessedRootURL: URL?
+    private var intake: Task<IntakeSummary, Never>?
+    private var checkLoop: Task<Void, Never>?
+    private var lastCheck = Date.distantPast
+    private var isCheckingMail = false
+
+    private static let checkInterval: TimeInterval = 5 * 60
+    private static let minimumCheckGap: TimeInterval = 60
+
+    private struct IntakeSummary {
+        var filed = 0
+        var waiting = 0
+
+        var message: String {
+            var parts: [String] = []
+            if filed > 0 { parts.append("\(filed) filed automatically") }
+            if waiting > 0 { parts.append("\(waiting) waiting in Inbox") }
+            return parts.joined(separator: ", ")
+        }
+    }
 
     public func document(id: String) -> DocumentRecord? {
         try? library?.document(id: id)
     }
 
     public init() {}
+
+    /// Opens the library and starts checking for new files and mail. Safe to call for every window.
+    public func start() {
+        if library == nil { bootstrap() }
+        guard checkLoop == nil else { return }
+        checkLoop = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(Self.checkInterval))
+                await self?.checkForNewDocuments()
+            }
+        }
+    }
+
+    /// Quiet check of the Drop folder and mailbox: on a timer and when the app comes to the front.
+    public func checkForNewDocuments() async {
+        guard library != nil, Date().timeIntervalSince(lastCheck) > Self.minimumCheckGap else { return }
+        lastCheck = Date()
+        await scanDropFolder(quietly: true)
+        if MailboxSettings.isConfigured {
+            await checkMailbox(quietly: true)
+        }
+    }
 
     public func bootstrap() {
         do {
@@ -49,6 +94,7 @@ public final class LibraryStore: ObservableObject {
 
             let lib = try DocumentLibrary(rootURL: root)
             library = lib
+            automation = lib.automation
             rootPath = lib.rootURL.path
             usingiCloud = LibraryLocation.isUsingiCloud
             usingCustomRoot = LibraryLocation.isUsingCustomRoot
@@ -60,11 +106,9 @@ public final class LibraryStore: ObservableObject {
             } else {
                 statusMessage = usingiCloud ? "Using iCloud Drive" : "Using local library (iCloud unavailable)"
             }
+            lastCheck = .distantPast
             Task {
-                await self.scanDropFolder()
-                if MailboxSettings.isConfigured {
-                    await self.checkMailbox()
-                }
+                await self.checkForNewDocuments()
                 await self.indexPendingDocuments()
             }
         } catch {
@@ -116,22 +160,124 @@ public final class LibraryStore: ObservableObject {
         }
     }
 
-    public func scanDropFolder() async {
+    // MARK: - Automatic filing
+
+    public func updateAutomation(_ settings: AutomationSettings) {
+        guard let library, settings != automation else { return }
+        do {
+            try library.saveAutomation(settings)
+            automation = settings
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Runs the automatic filing over everything that is still waiting.
+    public func fileInbox() async {
+        guard let library else { return }
+        guard let waiting = try? library.search(DocumentFilter(inboxOnly: true)), !waiting.isEmpty else {
+            statusMessage = "Inbox is empty"
+            return
+        }
+        isBusy = true
+        defer { isBusy = false }
+        let summary = await enqueueIntake(waiting.map(\.id), alwaysFile: true).value
+        statusMessage = summary.message
+    }
+
+    public func confirmFiling(_ document: DocumentRecord) {
+        guard let library else { return }
+        do {
+            _ = try library.confirmFiling(documentID: document.id)
+            reload()
+            statusMessage = "Confirmed. Similar documents will follow this example."
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func returnToInbox(_ document: DocumentRecord) {
+        guard let library else { return }
+        do {
+            let updated = try library.returnToInbox(documentID: document.id)
+            SpotlightIndexer.index(updated, fileURL: library.fileURL(for: updated))
+            reload()
+            statusMessage = "Moved back to Inbox"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// New documents are read and filed one after the other, in the order they arrived.
+    @discardableResult
+    private func enqueueIntake(_ ids: [String], alwaysFile: Bool = false) -> Task<IntakeSummary, Never> {
+        let previous = intake
+        let task = Task {
+            _ = await previous?.value
+            return await self.processIntake(ids, alwaysFile: alwaysFile)
+        }
+        intake = task
+        return task
+    }
+
+    private func processIntake(_ ids: [String], alwaysFile: Bool) async -> IntakeSummary {
+        var summary = IntakeSummary()
+        guard let library else { return summary }
+        for id in ids {
+            guard let record = try? library.document(id: id) else { continue }
+            if record.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                await runOCRAndIndex(documentID: id)
+            }
+            guard record.isInbox else { continue }
+            guard alwaysFile || library.automation.autoFile else {
+                summary.waiting += 1
+                continue
+            }
+            do {
+                let outcome = try await Task.detached(priority: .utility) {
+                    try library.autoFile(documentID: id)
+                }.value
+                if case .filed(let filed) = outcome {
+                    summary.filed += 1
+                    SpotlightIndexer.index(filed, fileURL: library.fileURL(for: filed))
+                    ExpiryReminderService.schedule(for: filed)
+                } else {
+                    summary.waiting += 1
+                }
+            } catch {
+                summary.waiting += 1
+                NSLog("Secretary: automatic filing failed for \(id): \(error.localizedDescription)")
+            }
+        }
+        reload()
+        return summary
+    }
+
+    /// Queues new documents and reports what happened to them.
+    private func receive(_ ids: [String], from source: String) async {
+        reload()
+        guard !ids.isEmpty else { return }
+        let new = "\(ids.count) new from \(source)"
+        statusMessage = "\(new), reading…"
+        let summary = await enqueueIntake(ids).value
+        statusMessage = "\(new): \(summary.message)"
+    }
+
+    public func scanDropFolder(quietly: Bool = false) async {
         guard let library else { return }
         do {
             // ingestDropFolder uses NSFileCoordinator on a GCD queue. Do not
             // queue.sync that from MainActor — same iCloud deadlock as Import.
             let imported = try await Task.detached(priority: .userInitiated) {
-                try library.ingestDropFolder()
+                try library.ingestDropFolder(settleTime: quietly ? 2 : 0)
             }.value
-            guard !imported.isEmpty else { return }
-            for record in imported {
-                Task { await self.runOCRAndIndex(documentID: record.id) }
+            guard !imported.isEmpty else {
+                if !quietly { statusMessage = "Drop folder is empty" }
+                return
             }
-            reload()
-            statusMessage = "Moved \(imported.count) file(s) from Drop → Inbox"
+            await receive(imported.map(\.id), from: "Drop folder")
         } catch {
-            errorMessage = error.localizedDescription
+            if !quietly { errorMessage = error.localizedDescription }
             NSLog("Secretary: Drop folder ingest failed: \(error.localizedDescription)")
         }
     }
@@ -154,30 +300,37 @@ public final class LibraryStore: ObservableObject {
         pendingSettingsTab = "mailbox"
     }
 
-    public func checkMailbox() async {
+    public func checkMailbox(quietly: Bool = false) async {
         guard let library else { return }
         guard MailboxSettings.isConfigured else {
             statusMessage = "Configure AgentMail in Settings to receive documents by email"
             return
         }
-        isBusy = true
-        defer { isBusy = false }
+        guard !isCheckingMail else {
+            if !quietly { statusMessage = "Already checking the mailbox…" }
+            return
+        }
+        isCheckingMail = true
+        if !quietly { isBusy = true }
+        defer {
+            isCheckingMail = false
+            if !quietly { isBusy = false }
+        }
         do {
-            let result = try await MailIngestService().ingestNewAttachments(into: library)
+            let result = try await MailIngestService().ingestNewMail(into: library)
             lastMailIngestResult = result
-            if result.imported > 0 {
-                let pending = try library.search(DocumentFilter(inboxOnly: true))
-                for record in pending.prefix(result.imported) {
-                    Task { await self.runOCRAndIndex(documentID: record.id) }
-                }
-                reload()
-            }
-            statusMessage = result.summary
-            if result.hasErrors {
+            mailboxProblem = result.errors.first
+            if result.hasErrors, !quietly {
                 errorMessage = result.errors.joined(separator: "\n")
             }
+            if result.imported > 0 {
+                await receive(result.importedIDs, from: "mail")
+            } else if !quietly {
+                statusMessage = result.summary
+            }
         } catch {
-            errorMessage = error.localizedDescription
+            mailboxProblem = error.localizedDescription
+            if !quietly { errorMessage = error.localizedDescription }
         }
     }
 
@@ -204,7 +357,7 @@ public final class LibraryStore: ObservableObject {
         }
     }
 
-    /// Extract text for any documents that still have empty OCR content.
+    /// Extract text for any documents that still have empty OCR content, and file new Inbox items.
     public func indexPendingDocuments() async {
         guard let library else { return }
         let pending: [DocumentRecord]
@@ -214,15 +367,9 @@ public final class LibraryStore: ObservableObject {
             return
         }
         guard !pending.isEmpty else { return }
-        await MainActor.run {
-            self.statusMessage = "Indexing \(pending.count) document(s)…"
-        }
-        for record in pending {
-            await runOCRAndIndex(documentID: record.id)
-        }
-        await MainActor.run {
-            self.statusMessage = "Search index ready"
-        }
+        statusMessage = "Indexing \(pending.count) document(s)…"
+        let summary = await enqueueIntake(pending.map(\.id)).value
+        statusMessage = summary.filed > 0 ? summary.message : "Search index ready"
     }
 
     public func ensureIndexed(documentID: String) async {
@@ -238,6 +385,7 @@ public final class LibraryStore: ObservableObject {
         do {
             documents = try library.search(filter)
             inboxCount = try library.search(DocumentFilter(inboxOnly: true)).count
+            autoFiledCount = try library.search(DocumentFilter(autoFiledOnly: true)).count
             refreshCategoryLists()
         } catch {
             errorMessage = error.localizedDescription
@@ -292,7 +440,7 @@ public final class LibraryStore: ObservableObject {
         guard let library else { return }
         isBusy = true
         Task {
-            var count = 0
+            var importedIDs: [String] = []
             var lastError: String?
             for url in urls {
                 // Pin security-scoped fileImporter / open-panel URLs before hopping off MainActor.
@@ -312,21 +460,17 @@ public final class LibraryStore: ObservableObject {
                     let record = try await Task.detached(priority: .userInitiated) {
                         try copyThenImport(url, preferredName: preferredName, pathExtension: ext, into: library)
                     }.value
-                    Task { await self.runOCRAndIndex(documentID: record.id) }
-                    count += 1
+                    importedIDs.append(record.id)
                 } catch {
                     lastError = error.localizedDescription
                     NSLog("Secretary: import failed for \(url.lastPathComponent): \(error.localizedDescription)")
                 }
             }
-            self.reload()
             self.isBusy = false
-            if count > 0 {
-                self.statusMessage = "Imported \(count) file(s) to Inbox"
-            }
             if let lastError {
                 self.errorMessage = lastError
             }
+            await self.receive(importedIDs, from: "import")
         }
     }
 
@@ -357,11 +501,8 @@ public final class LibraryStore: ObservableObject {
                     }
                     return ids
                 }.value
-                for id in importedIDs {
-                    Task { await self.runOCRAndIndex(documentID: id) }
-                }
-                self.reload()
-                self.statusMessage = "Imported \(importedIDs.count) file(s) from folder"
+                self.isBusy = false
+                await self.receive(importedIDs, from: "folder")
             } catch {
                 self.errorMessage = error.localizedDescription
                 NSLog("Secretary: folder import failed: \(error.localizedDescription)")
@@ -378,9 +519,8 @@ public final class LibraryStore: ObservableObject {
                 let record = try await Task.detached(priority: .userInitiated) {
                     try library.importData(data, filenameHint: hint, pathExtension: pathExtension)
                 }.value
-                Task { await self.runOCRAndIndex(documentID: record.id) }
-                self.reload()
-                self.statusMessage = "Added scan to Inbox"
+                self.isBusy = false
+                await self.receive([record.id], from: "scan")
             } catch {
                 self.errorMessage = error.localizedDescription
                 NSLog("Secretary: importData failed: \(error.localizedDescription)")
@@ -430,7 +570,7 @@ public final class LibraryStore: ObservableObject {
     ) {
         guard let library else { return }
         do {
-            var status = paymentStatus
+            let status = paymentStatus
             var paid = paidAt
             if let status {
                 if status == .paid, paid == nil { paid = Date() }
@@ -549,7 +689,7 @@ public final class LibraryStore: ObservableObject {
             self.reload()
         } catch {
             NSLog("Secretary: OCR/index failed for \(documentID): \(error.localizedDescription)")
-            self.errorMessage = error.localizedDescription
+            statusMessage = "Could not read a document: \(error.localizedDescription)"
         }
     }
 

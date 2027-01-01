@@ -122,12 +122,11 @@ public struct FolderSchema: Sendable {
         return type
     }
 
-    /// Leading `YYYY-MM-DD` from a Secretary filename.
+    /// Leading `YYYY-MM-DD` from a Secretary filename, as local midnight like every other calendar day in the app.
     public static func documentDate(fromFilename filename: String) -> Date? {
         let prefix = String(filename.prefix(10))
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter.date(from: prefix)
     }

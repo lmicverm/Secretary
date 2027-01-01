@@ -10,7 +10,13 @@ Documents live as a real folder tree (Finder / Files). Classification *is* the p
 - A free **Personal Team** is enough to run **SecretaryMac** Debug locally
 - A paid Apple Developer team is required for iCloud Drive (`iCloud.be.vermeir.secretary`) and for installing on a physical iPhone
 
-## Open & run (Mac, Personal Team)
+## Install on the Mac
+
+Double-click [`install-mac.command`](install-mac.command) in Finder. It builds Secretary, puts it in Applications and opens it. Xcode has to be installed but does not need to be open. After an update (`git pull`), double-click it again; your documents and settings stay.
+
+It signs with the team you selected in Xcode, or for this Mac only when there is none. Without a team, macOS asks for access to the saved mailbox key after each update: enter your Mac password and choose **Always Allow**. Like Debug, this build uses the local library, not iCloud.
+
+## Open & run from Xcode (Mac, Personal Team)
 
 Use the **SecretaryMac** scheme. Do **not** run the iOS **Secretary** scheme as “Designed for iPad” on the Mac — that path is a different target and still expects device/iCloud signing.
 
@@ -49,6 +55,32 @@ Regenerate the Xcode project after adding source files:
 python3 Scripts/generate_xcodeproj.py
 ```
 
+Tests (needs Xcode): `swift test` in `Packages/SecretaryCore`.
+
+## Automatic filing
+
+While Secretary is running it checks the mailbox and the Drop folder every five minutes, and again when it comes to the front. Every new document is read (OCR if needed) and then either filed or left in the Inbox:
+
+- **Clear:** filed in the right folder, listed under **Filed automatically** until you choose **Looks right** or **Back to Inbox**. A document you send back is never filed automatically again.
+- **Unclear:** stays in the Inbox with suggestions. That includes documents that fit two folders, possible duplicates and unreadable scans.
+
+Confirming or moving a document teaches Secretary where similar ones belong. Unconfirmed automatic moves teach nothing.
+
+Set this up under **Settings → Automation**:
+
+1. Enter your **company name** and **VAT number**. Documents that name the company go to `BV`, the rest to `Personal`. Without this, invoices usually wait in the Inbox.
+2. On the Mac, turn on **Open Secretary at login** so mail is picked up without thinking about it.
+
+The rules know Belgian paperwork in Dutch, including compound words ("woningverzekering", "waterfactuur"), and the common French and English terms. They live in [`TopicClassifier.swift`](Packages/SecretaryCore/Sources/SecretaryCore/Classification/TopicClassifier.swift). When you add one, add a sample to [`DutchSamples.swift`](Packages/SecretaryCore/Tests/SecretaryCoreTests/DutchSamples.swift).
+
+## Mail
+
+Secretary reads a dedicated [AgentMail](https://agentmail.to) address (**Settings → Mailbox**). Forward documents to it, or give it to suppliers.
+
+- Attachments are imported one by one. The sender, subject and text of the email go into the notes, so they are searchable and help with filing.
+- An email without a usable attachment is kept as a `.txt` document. Switch this off under **Settings → Automation**.
+- If a download fails, the email is tried again at the next check.
+
 ## Library layout
 
 ```
@@ -56,7 +88,7 @@ Secretary/
   Inbox/
   Personal/{Insurance,Tax,Banking,School,Housing,Identity,Health,Vehicles,Work}/
   BV/{Governance,Tax,Accounting,Banking,Insurance,SocialSecretariat,Contracts,Invoices}/
-  .secretary/index.sqlite
+  .secretary/index.sqlite, automation.json, …
 ```
 
 Filenames: `YYYY-MM-DD__type__short-title.ext`
@@ -67,7 +99,9 @@ Filenames: `YYYY-MM-DD__type__short-title.ext`
 |---|---|---|
 | Import / drag-drop | yes | Photos, Files |
 | Document scanner | — | VisionKit |
-| AgentMail ingest (email attachments) | yes | yes |
+| AgentMail (attachments and email text) | yes | yes |
+| Automatic filing, with undo | yes | yes, while open |
+| Word / OpenDocument text | yes | — |
 | Classify (move into tree) | yes | yes |
 | Find in open PDF (⌘F) | yes | preview find bar |
 | Resizable detail split | yes (persisted) | stacked |

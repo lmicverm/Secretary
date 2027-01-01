@@ -2,6 +2,7 @@ import SecretaryCore
 import SwiftUI
 #if os(macOS)
 import AppKit
+import ServiceManagement
 #else
 import UIKit
 #endif
@@ -16,6 +17,11 @@ struct SettingsView: View {
     @EnvironmentObject private var store: LibraryStore
     var initialTab: SettingsTab = .library
     @State private var selectedTab: SettingsTab
+    @State private var automation = AutomationSettings()
+    #if os(macOS)
+    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @State private var launchAtLoginError: String?
+    #endif
     @State private var newCategorySpace: DocumentSpace = .personal
     @State private var newCategoryName = ""
     @State private var apiKey = MailboxSettings.apiKey ?? ""
@@ -40,7 +46,7 @@ struct SettingsView: View {
                 .tabItem { Label("Library", systemImage: "folder") }
                 .tag(SettingsTab.library)
             intakeTab
-                .tabItem { Label("Intake", systemImage: "tray.and.arrow.down") }
+                .tabItem { Label("Automation", systemImage: "wand.and.stars") }
                 .tag(SettingsTab.intake)
             mailboxTab
                 .tabItem { Label("Mailbox / AgentMail", systemImage: "envelope") }
@@ -166,11 +172,78 @@ struct SettingsView: View {
         .padding(SecretaryTheme.spacingSM)
     }
 
+    private var automationSections: some View {
+        Group {
+            Section {
+                Toggle("File documents automatically", isOn: $automation.autoFile)
+                Toggle("Keep emails without attachments", isOn: $automation.importEmailText)
+                #if os(macOS)
+                Toggle("Open Secretary at login", isOn: $launchAtLogin)
+                    .onChange(of: launchAtLogin) { _, enabled in setLaunchAtLogin(enabled) }
+                if let launchAtLoginError {
+                    Text(launchAtLoginError)
+                        .font(SecretaryTheme.Typography.metadata)
+                        .foregroundStyle(SecretaryTheme.warn)
+                }
+                #endif
+            } header: {
+                Text("Automatic filing")
+            } footer: {
+                Text("New mail and files are only picked up while Secretary is running. Unclear documents stay in the Inbox, and every automatic move can be undone.")
+                    .font(SecretaryTheme.Typography.metadata)
+                    .foregroundStyle(SecretaryTheme.textTertiary)
+            }
+
+            Section {
+                TextField("Company name", text: $automation.companyName, prompt: Text("Voorbeeld BV"))
+                    .autocorrectionDisabled()
+                TextField("VAT / company number", text: $automation.companyNumber, prompt: Text("BE 0123.456.789"))
+                    .autocorrectionDisabled()
+                Button("Save") { saveAutomation() }
+                    .buttonStyle(.bordered)
+                    .disabled(automation == store.automation)
+            } header: {
+                Text("Your company")
+            } footer: {
+                Text("Documents that name your company go to Business, everything else to Personal. Separate several names or numbers with commas.")
+                    .font(SecretaryTheme.Typography.metadata)
+                    .foregroundStyle(SecretaryTheme.textTertiary)
+            }
+        }
+        .font(SecretaryTheme.Typography.bodySecondary)
+    }
+
+    /// Saves, then looks at the Inbox again: knowing the company settles many documents.
+    private func saveAutomation() {
+        store.updateAutomation(automation)
+        if automation.autoFile {
+            Task { await store.fileInbox() }
+        }
+    }
+
+    #if os(macOS)
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        guard enabled != (SMAppService.mainApp.status == .enabled) else { return }
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLoginError = nil
+        } catch {
+            launchAtLoginError = error.localizedDescription
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+        }
+    }
+    #endif
+
     private var intakeTab: some View {
         Form {
+            automationSections
             Section {
                 VStack(alignment: .leading, spacing: SecretaryTheme.spacingSM) {
-                    Text("Put PDFs or photos in the Drop folder. Secretary moves them into Inbox when the app opens or when you scan.")
+                    Text("Put PDFs or photos in the Drop folder. Secretary picks them up when the app opens and every few minutes while it runs.")
                         .font(SecretaryTheme.Typography.caption)
                         .foregroundStyle(SecretaryTheme.textSecondary)
                     
@@ -201,12 +274,23 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .padding(SecretaryTheme.spacingSM)
+        .onAppear { automation = store.automation }
+        .onChange(of: automation.autoFile) { _, _ in store.updateAutomation(savedToggles) }
+        .onChange(of: automation.importEmailText) { _, _ in store.updateAutomation(savedToggles) }
+    }
+
+    /// Switches apply at once. Half-typed company details wait for Save.
+    private var savedToggles: AutomationSettings {
+        var settings = store.automation
+        settings.autoFile = automation.autoFile
+        settings.importEmailText = automation.importEmailText
+        return settings
     }
 
     private var mailboxTab: some View {
         Form {
             Section {
-                Text("Send documents to a dedicated AgentMail address. Attachments (PDFs, images, Office docs) import into Inbox.")
+                Text("Forward documents to a dedicated AgentMail address. Secretary reads new mail every few minutes and files the attachments. Emails without an attachment are kept as text.")
                     .font(SecretaryTheme.Typography.caption)
                     .foregroundStyle(SecretaryTheme.textSecondary)
                 Text("Mac: Secretary → Settings… (⌘,) → Mailbox / AgentMail → paste API key. iOS: Sidebar → Settings → Mailbox / AgentMail.")
@@ -399,7 +483,7 @@ struct SettingsView: View {
                             } else {
                                 Image(systemName: "arrow.down.doc")
                             }
-                            Text("Fetch mail attachments")
+                            Text("Check mail now")
                         }
                         .font(SecretaryTheme.Typography.captionMedium)
                     }
@@ -447,7 +531,7 @@ struct SettingsView: View {
                     }
                 }
             } header: {
-                Text("Fetch Attachments")
+                Text("New mail")
             }
             
             if let error = mailboxError {

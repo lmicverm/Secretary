@@ -11,6 +11,7 @@ public enum DocumentTitleGenerator {
     ) -> String {
         let source = originalFilename.isEmpty ? filename : originalFilename
         let fromFile = titleFromFilename(source, documentType: documentType)
+        if let subject = emailSubject(in: ocrText) { return subject }
         if let fromOCR = titleFromOCR(ocrText, hintType: documentType), !fromOCR.isEmpty {
             if SuggestionSanitizer.isAcceptablePhrase(fromOCR),
                !SuggestionSanitizer.looksLikeOCRFragment(fromOCR, filenameTitle: fromFile) {
@@ -47,12 +48,16 @@ public enum DocumentTitleGenerator {
 
     /// First short OCR line that looks like an issuer / correspondent name.
     public static func correspondentHint(from ocrText: String) -> String? {
+        if let sender = emailField("Van", in: ocrText) {
+            let name = sender.components(separatedBy: "<")[0].trimmingCharacters(in: CharacterSet(charactersIn: " \""))
+            return name.isEmpty || name.contains("@") ? nil : String(name.prefix(48))
+        }
         let lines = ocrText
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && $0.count >= 4 && $0.count <= 90 }
-            .prefix(12)
+            .prefix(6)
 
         let issuer = lines.first { line in
             let lower = line.lowercased()
@@ -60,49 +65,81 @@ public enum DocumentTitleGenerator {
                 return false
             }
             if lower.contains("page ") || lower.hasPrefix("http") { return false }
+            // Salutations and the header lines of imported emails are not an issuer.
+            let openings = ["geachte", "beste ", "dear ", "van:", "aan:", "onderwerp", "ontvangen", "betreft", "datum"]
+            if openings.contains(where: lower.hasPrefix) { return false }
             let blocked: Set<String> = [
                 "factuur", "invoice", "creditnota", "btw", "vat", "totaal", "total",
                 "aanslagbiljet", "verzekering", "polis"
             ]
             if blocked.contains(where: { lower == $0 || lower.hasPrefix($0 + " ") }) { return false }
             guard SuggestionSanitizer.isAcceptablePhrase(line) else { return false }
+            // "Loonbrief" or "Huurovereenkomst hoofdverblijfplaats" names the document, not its sender.
+            if documentName(in: line)?.position == 0 { return false }
+            // Labelled fields, addresses and sentences are not names.
+            if line.contains(":") || line.filter(\.isNumber).count >= 4 { return false }
             let letters = line.filter(\.isLetter).count
-            return letters >= 4 && line.count <= 48
+            return letters >= 4 && line.count <= 48 && line.split(separator: " ").count <= 6
         }
         guard let issuer else { return nil }
         return String(issuer.prefix(48)).capitalizedWords
+    }
+
+    /// Subject of an email that was imported as text.
+    static func emailSubject(in text: String) -> String? {
+        guard let subject = emailField("Onderwerp", in: text), SuggestionSanitizer.isAcceptablePhrase(subject) else { return nil }
+        return String(subject.prefix(72))
+    }
+
+    /// A field from the header `MailIngestService` puts above the text of an imported email.
+    private static func emailField(_ name: String, in text: String) -> String? {
+        guard text.hasPrefix("Van: ") else { return nil }
+        return text.components(separatedBy: "\n").prefix(3)
+            .first { $0.hasPrefix("\(name): ") }
+            .map { String($0.dropFirst(name.count + 2)) }
+    }
+
+    private static let documentNames: [(pattern: String, name: String)] = [
+        (#"\baanslagbiljet\b"#, "Aanslagbiljet"),
+        (#"\bpersonenbelasting\b"#, "Personenbelasting"),
+        (#"\bbtw-?aangifte\b"#, "Btw-aangifte"),
+        (#"\b\w*factuur\b|\binvoice\b"#, "Factuur"),
+        (#"\bcreditnota\b|\bcredit\s*note\b"#, "Creditnota"),
+        (#"\bofferte\b"#, "Offerte"),
+        (#"\bverzekeringsbewijs\b"#, "Verzekeringsbewijs"),
+        (#"\bpolis\b|\bverzekeringspolis\b|\binsurance\s*policy\b"#, "Verzekeringspolis"),
+        (#"\bbankafschrift\b|\brekeninguittreksel\b|\baccount\s*statement\b"#, "Rekeninguittreksel"),
+        (#"\bloonfiche\b|\bloonbrief\b|\bpayslip\b"#, "Loonfiche"),
+        (#"\bjaarrekening\b"#, "Jaarrekening"),
+        (#"\bhuurcontract\b|\bhuurovereenkomst\b"#, "Huurcontract"),
+        (#"\bidentiteitskaart\b|\beID\b"#, "Identiteitskaart"),
+        (#"\brijbewijs\b"#, "Rijbewijs"),
+        (#"\bpaspoort\b|\bpassport\b"#, "Paspoort"),
+        (#"\bkeuringsbewijs\b|\bkeuring\b"#, "Keuring"),
+        (#"\bschoolrekening\b"#, "Schoolrekening"),
+        (#"\bboekingsbevestiging\b"#, "Boekingsbevestiging"),
+        (#"\bdienstverleningsovereenkomst\b"#, "Dienstverleningsovereenkomst"),
+        (#"\b\w*overeenkomst\b|\bcontract\b"#, "Overeenkomst"),
+        (#"\bnotulen\b"#, "Notulen"),
+        (#"\bstatuten\b"#, "Statuten"),
+    ]
+
+    /// The document name mentioned first, with its offset.
+    private static func documentName(in text: String) -> (name: String, position: Int)? {
+        documentNames
+            .compactMap { entry -> (name: String, position: Int)? in
+                guard let range = text.range(of: entry.pattern, options: [.regularExpression, .caseInsensitive]) else { return nil }
+                return (entry.name, text.distance(from: text.startIndex, to: range.lowerBound))
+            }
+            .min { $0.position < $1.position }
     }
 
     public static func titleFromOCR(_ text: String, hintType: String? = nil) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 12 else { return nil }
 
-        let patterns: [(String, String)] = [
-            (#"(?i)\baanslagbiljet\b"#, "Aanslagbiljet"),
-            (#"(?i)\bpersonenbelasting\b"#, "Personenbelasting"),
-            (#"(?i)\bfactuur\b|\binvoice\b"#, "Factuur"),
-            (#"(?i)\bcreditnota\b|\bcredit\s*note\b"#, "Creditnota"),
-            (#"(?i)\bpolis\b|\bverzekeringspolis\b|\binsurance\s*policy\b"#, "Verzekeringspolis"),
-            (#"(?i)\bbankafschrift\b|\baccount\s*statement\b"#, "Bankafschrift"),
-            (#"(?i)\bloonfiche\b|\bloonbrief\b|\bpayslip\b"#, "Loonfiche"),
-            (#"(?i)\bjaarrekening\b"#, "Jaarrekening"),
-            (#"(?i)\bhuurcontract\b|\bhuurovereenkomst\b"#, "Huurcontract"),
-            (#"(?i)\bidentiteitskaart\b|\beID\b"#, "Identiteitskaart"),
-            (#"(?i)\brijbewijs\b"#, "Rijbewijs"),
-            (#"(?i)\bpaspoort\b|\bpassport\b"#, "Paspoort"),
-            (#"(?i)\bkeuring\b"#, "Keuring"),
-            (#"(?i)\bovereenkomst\b|\bcontract\b"#, "Overeenkomst"),
-            (#"(?i)\bnotulen\b"#, "Notulen"),
-            (#"(?i)\bstatuten\b"#, "Statuten"),
-        ]
-
-        var subject: String?
-        for (pattern, label) in patterns {
-            if trimmed.range(of: pattern, options: .regularExpression) != nil {
-                subject = label
-                break
-            }
-        }
+        // Further down, other document types get mentioned in passing.
+        let subject = documentName(in: String(trimmed.prefix(800)))?.name
 
         let issuer = correspondentHint(from: text)
 
@@ -159,16 +196,18 @@ public enum DocumentTitleGenerator {
 }
 
 private extension String {
+    /// Capitalizes plain and ALL-CAPS words. Mixed case ("Sint-Lucas"), short acronyms ("KBC") and
+    /// Dutch connecting words ("Praktijk voor logopedie") stay as they are.
     var capitalizedWords: String {
-        split(separator: " ")
-            .map { word -> String in
-                let s = String(word)
-                // Keep short ALL-CAPS tokens (KBC, BTW, RSZ, IBAN)
-                if s.count <= 4, s.uppercased() == s, s.rangeOfCharacter(from: .letters) != nil {
-                    return s.uppercased()
-                }
-                guard let first = s.first else { return s }
-                return String(first).uppercased() + s.dropFirst().lowercased()
+        let connecting: Set<String> = ["van", "de", "der", "den", "het", "voor", "tot", "en", "te", "op", "in", "of", "met", "vzw"]
+        return split(separator: " ")
+            .enumerated()
+            .map { index, part -> String in
+                let word = String(part)
+                if index > 0, connecting.contains(word) { return word }
+                if word.count <= 4, word.uppercased() == word { return word }
+                let rest = word.uppercased() == word ? word.dropFirst().lowercased() : String(word.dropFirst())
+                return word.prefix(1).uppercased() + rest
             }
             .joined(separator: " ")
     }

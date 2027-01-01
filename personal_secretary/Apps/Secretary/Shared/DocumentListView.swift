@@ -69,6 +69,17 @@ struct DocumentListView: View {
                         }
                     }
                 } else if store.filter.inboxOnly {
+                    if !store.automation.autoFile || store.inboxCount > 1 {
+                        Button {
+                            Task { await store.fileInbox() }
+                        } label: {
+                            Label("File Inbox automatically", systemImage: "wand.and.stars")
+                                .font(SecretaryTheme.Typography.captionMedium)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(SecretaryTheme.accent)
+                        .disabled(store.isBusy)
+                    }
                     Section("Waiting") {
                         ForEach(store.documents) { doc in
                             documentRow(doc)
@@ -83,7 +94,6 @@ struct DocumentListView: View {
             #if os(macOS)
             .onDrop(of: SecretaryUTTypes.importTypes.map(\.identifier), isTargeted: nil) { providers in
                 handleDrop(providers)
-                return true
             }
             #endif
         }
@@ -105,6 +115,7 @@ struct DocumentListView: View {
 
     private var emptyTitle: String {
         if store.filter.inboxOnly { return "Inbox is empty" }
+        if store.filter.autoFiledOnly { return "Nothing to check" }
         if store.filter.favoritesOnly { return "No favorites yet" }
         if store.filter.expiringWithinDays != nil { return "Nothing expiring soon" }
         if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "No matches" }
@@ -113,6 +124,7 @@ struct DocumentListView: View {
 
     private var emptyIcon: String {
         if store.filter.inboxOnly { return "tray" }
+        if store.filter.autoFiledOnly { return "wand.and.stars" }
         if store.filter.favoritesOnly { return "star" }
         if store.filter.expiringWithinDays != nil { return "calendar.badge.clock" }
         if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "magnifyingglass" }
@@ -120,6 +132,9 @@ struct DocumentListView: View {
     }
 
     private var emptyDescription: String {
+        if store.filter.autoFiledOnly {
+            return "Documents that Secretary filed for you appear here until you confirm them."
+        }
         if store.filter.favoritesOnly {
             return "Star a document to keep it here."
         }
@@ -165,6 +180,7 @@ struct DocumentListView: View {
 
     private var title: String {
         if store.filter.inboxOnly { return "Inbox" }
+        if store.filter.autoFiledOnly { return "Filed automatically" }
         if store.filter.favoritesOnly { return "Favorites" }
         if let space = store.filter.space, let cat = store.filter.category {
             return "\(space.rawValue) / \(cat)"
@@ -249,6 +265,13 @@ struct DocumentRow: View {
                         .foregroundStyle(SecretaryTheme.textTertiary)
                         .lineLimit(1)
                     
+                    if document.filingState == .automatic {
+                        Image(systemName: "wand.and.stars")
+                            .font(.system(size: 10))
+                            .foregroundStyle(SecretaryTheme.accent)
+                            .help("Filed automatically")
+                            .accessibilityLabel("Filed automatically")
+                    }
                     if document.paymentStatus == .unpaid {
                         unpaidBadge
                     }
