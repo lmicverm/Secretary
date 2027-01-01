@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Security
 
 /// Lightweight AgentMail REST client — poll when the app is open (no always-on server).
@@ -288,7 +289,11 @@ public enum KeychainError: Error, LocalizedError, Equatable {
 enum Keychain {
     private static let service = "be.vermeir.secretary"
 
+    /// Answers kept until the app quits. After a rebuild without a team, macOS asks the user on every read.
+    private static let known = OSAllocatedUnfairLock<[String: String?]>(initialState: [:])
+
     static func set(_ value: String, account: String) throws {
+        forget(account)
         let data = Data(value.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -313,6 +318,7 @@ enum Keychain {
     }
 
     static func get(account: String) -> String? {
+        if let answer = known.withLock({ $0[account] }) { return answer }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -322,11 +328,19 @@ enum Keychain {
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        let denied = status == errSecAuthFailed || status == errSecUserCanceled
+        guard status == errSecSuccess || denied else { return nil }
+        let value = (item as? Data).flatMap { String(data: $0, encoding: .utf8) }
+        known.withLock { _ = $0.updateValue(value, forKey: account) }
+        return value
+    }
+
+    private static func forget(_ account: String) {
+        known.withLock { _ = $0.removeValue(forKey: account) }
     }
 
     static func delete(account: String) {
+        forget(account)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
